@@ -1,0 +1,9 @@
+# Extra SITL defaults so the simulated FC is set up like the Cube (see the
+# mission_controller README parameter table). start_sitl.sh loads this after
+# ArduPilot's own copter.parm. Values you change in Mission Planner are kept
+# in SITL's eeprom.bin until you start it with --wipe.
+SERIAL2_PROTOCOL 2
+SERIAL2_BAUD 921
+BRD_SER2_RTSCTS 0
+SERVO7_FUNCTION 0
+GUID_TIMEOUT 3

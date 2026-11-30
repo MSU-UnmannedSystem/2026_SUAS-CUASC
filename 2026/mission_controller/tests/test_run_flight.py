@@ -23,7 +23,7 @@ def load(sim, items):
 
 @pytest.fixture
 def vehicle(background):
-    sim = NavGuidedVehicle(FakeLink(), guided_seq=5, start_seq=1)
+    sim = NavGuidedVehicle(FakeLink(device="/dev/ttyTHS1"), guided_seq=5, start_seq=1)
     sim.mode = "STABILIZE"
     sim.armed = False
     background(sim.tick, period_s=0.02)
@@ -119,8 +119,10 @@ def test_only_link_touches_the_connection():
     assert offenders == []
 
 
-def test_independent_of_drone_simulator():
-    imports = re.compile(r"^\s*(from|import)\s+\S*(drone_simulator|competition)", re.M)
+def test_independent_of_drone_controller():
+    """mission_controller flies on its own; drone_controller builds on it, not the reverse."""
+    imports = re.compile(r"^\s*(from|import)\s+\S*(drone_controller|drone_simulator|competition)",
+                         re.M)
     offenders = [p.relative_to(PACKAGE).as_posix() for p in PACKAGE.rglob("*.py")
                  if imports.search(p.read_text())]
     assert offenders == []
@@ -236,39 +238,24 @@ def test_no_handover_records_only(vehicle, monkeypatch, tmp_path):
     assert not any(c.method == "set_position_target_local_ned_send" for c in vehicle.link.calls)
 
 
-def test_whole_flight_through_main(vehicle, monkeypatch, tmp_path):
-    """SITL-style run: wait, handover (simulated target), FC release, mission, disarm."""
+def test_refuses_a_network_link(vehicle, monkeypatch, tmp_path):
+    """Hardware only: SITL goes through drone_controller."""
     hardware(vehicle, monkeypatch)
-    monkeypatch.setattr(run_flight, "HandoverConfig",
-                        lambda **kw: HandoverConfig(**dict(FAST, **kw)))
-    target_lat = 35.05 + 1.5 / 111319.5           # 1.5 m north of where the vehicle starts
+    vehicle.link.device = "tcp:127.0.0.1:5763"
+    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 1
+    _, text = run_files(tmp_path, "check")
+    assert "mission_controller is for the Cube over a serial port" in text
+    assert vehicle.link.calls == []
 
-    def pilot_and_fc():
-        time.sleep(0.5)
-        vehicle.armed, vehicle.mode, vehicle.alt_m = True, "AUTO", 7.62
-        vehicle.seq = 5                           # AUTO reaches NAV_GUIDED_ENABLE
-        while vehicle.seq != 8:                   # until the Jetson hands back
-            time.sleep(0.05)
-        time.sleep(1.5)
-        vehicle.armed = False                     # rest of the mission, landed
 
-    threading.Thread(target=pilot_and_fc, daemon=True).start()
-    assert run_flight.main(["--device", "tcp:127.0.0.1:5762", "--sim-target",
-                            "%.7f,-118.15" % target_lat, "--log-dir", str(tmp_path)]) == 0
-
-    stem, text = run_files(tmp_path, "sitl")
-    for expected in ("READY", "Handover started", "Locked: within",
-                     "Handing back to the FC at item 7", "Handover outcome: locked",
-                     "FC released the payload: servo7_raw 1100 -> 1900 us",
-                     "Mode STABILIZE -> AUTO", "Mission item 5 -> 8", "ARMED", "DISARMED",
-                     "RUN SUMMARY: handover locked, release confirmed"):
-        assert expected in text, expected
-    ticks = csv_rows(stem + "_handover.csv")
-    assert ticks[0]["phase"] == "ALIGN" and float(ticks[0]["fwd_m"]) > 1.0
-    assert ticks[-1]["phase"] == "locked"
-    telemetry = csv_rows(stem + "_telemetry.csv")
-    assert {"STABILIZE", "AUTO"} <= {r["mode"] for r in telemetry}
-    assert telemetry[-1]["release_servo_us"] == "1900"
+def test_refuses_to_run_off_the_jetson(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(run_flight, "on_jetson", lambda: False)
+    connects = []
+    monkeypatch.setattr(run_flight.Link, "connect", staticmethod(lambda config: connects.append(1)))
+    log_dir = tmp_path / "logs"
+    assert run_flight.main(["--check-only", "--log-dir", str(log_dir)]) == 2
+    assert "runs on the Jetson only" in capsys.readouterr().err
+    assert connects == [] and not log_dir.exists()   # no connection, no log files
 
 
 class FakeCamera:
@@ -337,7 +324,7 @@ def test_wrong_camera_size_warns(caplog):
 
 @pytest.mark.parametrize("argv", [["--bench", "--check-only"], ["--bench-alt", "2"],
                                   ["--bench", "--bench-alt", "0"],
-                                  ["--bench", "--sim-target", "35,-118"]])
+                                  ["--sim-target", "35,-118"]])   # SITL is drone_controller
 def test_bench_argument_validation(argv):
     with pytest.raises(SystemExit):
         run_flight.main(argv)

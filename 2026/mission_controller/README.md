@@ -1,8 +1,12 @@
 # mission_controller: Jetson code for real flights
 
-`drone_simulator/` is for local testing. `mission_controller/` is what runs on the Jetson during a
-flight. It's standalone: the parts it reuses from `drone_simulator` (Link, commands, mission
-read-back, params) were copied in, so it doesn't import `drone_simulator` at all.
+`mission_controller/` is what runs on the Jetson during a flight, talking to the Cube Orange+ over
+the TELEM2 UART. It's hardware only: it runs only on the Jetson, and only over a serial port.
+
+`drone_controller/` (next to it) is for local testing with ArduPilot SITL, also on the Jetson. It
+runs this same code, unchanged, against SITL instead of the Cube, with a simulated target in place
+of what the camera sees. See its README. The 2025-era `drone_simulator` (where the Jetson flew the
+whole mission) is archived in `2025/drone_simulator_archive/`.
 
 ## Who does what
 
@@ -120,7 +124,9 @@ python3 -m pytest mission_controller/tests -v       # all pass, camera tests inc
 
 ## Running it
 
-From the `2026` folder (or by full path). The defaults are `/dev/ttyTHS1` @ 921600 and camera 0.
+On the Jetson, from the `2026` folder (or by full path). The defaults are `/dev/ttyTHS1` @ 921600
+and camera 0. It refuses to start anywhere but a Jetson, and refuses a network `--device`
+(`tcp:`/`udp:`): SITL goes through `drone_controller`.
 
 ```bash
 python3 mission_controller/run_flight.py --check-only               # log the Cube setup, then exit
@@ -146,7 +152,7 @@ python3 mission_controller/run_flight.py --name field-test-1        # flight
 
 Every run, including failed connections and `--check-only`, writes its own files to
 `mission_controller/logs/` (or `--log-dir`). They're named with the date, time and `--name`
-(default `flight`, `check`, `bench` or `sitl`):
+(default `flight`, `check` or `bench`):
 
 ```
 logs/2026-11-05_14-32-10_field-test-1.log             everything: checks, FC params, the loaded
@@ -197,93 +203,11 @@ and so every ground offset, would be wrong. If reads start failing mid-flight (c
 warning every 5 s and guidance sees "no target". A YOLO detector replaces it by implementing
 `detect()` / `close()`.
 
-## Testing in SITL (no camera)
+## Testing in SITL
 
-`sitl/handover_test.waypoints`:
-1. Takeoff to 15 m.
-2. A waypoint 2.0 m N / 1.5 m E of a simulated target at 35.0610, -118.1570, at 15 m.
-3. The same point at 7.62 m.
-4. `DO_GUIDED_LIMITS` (120 s, 5-12 m, 25 m).
-5. `GUIDED_ENABLE`.
-6. `DO_JUMP` to item 8, repeat −1 (the guard).
-7. `DO_SET_SERVO` 7 1900.
-8. A waypoint, then RTL.
-
-`sitl/handover_fallback_test.waypoints` is the same mission with a **15 s** limits timeout. It's
-for checking the FC's own fallback: stop the Jetson code mid-centring (Ctrl-C), then expect the FC
-to hold, end the handover at 15 s, jump past the release, and finish the mission with servo 7
-unchanged.
-
-`--sim-target` replaces the camera with `sitl/sim_detector.py`, which projects that target into
-the image from the drone's own position and attitude. It's refused on a serial device.
-
-```bash
-# terminal 1: SITL with MAVProxy
-cd ~/projects/Drone_SIM/ArduPilot && Tools/autotest/sim_vehicle.py -v ArduCopter -w --custom-location=35.0605,-118.156,850,0 --console --map
-# at the MAVProxy prompt
-wp load <repo>/2026/mission_controller/sitl/handover_test.waypoints
-# terminal 2 (from 2026/): the Jetson code against SERIAL1
-python3 mission_controller/run_flight.py --device tcp:127.0.0.1:5762 --sim-target 35.0610,-118.1570
-#   add --sim-hide-after 3 to make the target vanish while centring (lost-lock test)
-# back at the MAVProxy prompt
-mode guided / arm throttle / takeoff 15 / (at ~15 m) mode auto
-# before flying it again after landing: wp set 1
-```
-
-Reset the release output before each run (`servo set 7 1100` at the MAVProxy prompt). The Jetson
-only counts a release as confirmed if the output *changes* to 1900, so a value left over from an
-earlier flight can't fake one.
-
-Results on 2026-11-03 (ArduPilot master after 4.6.0-beta1), current flow:
-
-- **Lock → FC release:** the FC descended to 7.62 m. The Jetson centred from 2.44 m away, horizontal
-  only (altitude stayed 7.62–7.64 m), and locked after 2 s, about 7 s in. It handed back at item 6,
-  and the FC fired the release: `servo7_raw 1100 -> 1900 us`. The FC continued at item 7, then
-  RTL, and landed.
-- **Lost lock (`--sim-hide-after 3`):** the target vanished 1.8 m off. The drone held at
-  7.63–7.64 m for 10 s, then the Jetson handed back at item 7, skipping the release. Servo 7 was
-  still 1100 µs after landing.
-
-Results with the guard `DO_JUMP` (2026-11-03 and 2026-11-05):
-
-- **Lock → release through the guard:** the Jetson centred from 2.45 m to 0.12 m in 6 s at
-  7.64 m and handed back at item 7 (the `DO_SET_SERVO`). The FC released (`servo7_raw 0 -> 1900`),
-  continued at item 8 without taking the jump, then RTL'd and landed.
-- **Jetson crash → no release (`handover_fallback_test.waypoints`):** the Jetson code was killed with
-  SIGKILL 2 s into the handover. The FC held at 7.63 m on item 5 and, at the 15 s limits timeout,
-  went straight to "Mission: 8 WP", following the guard past the release. It RTL'd and landed.
-  Servo 7 stayed at 0 in all 144 one-second samples.
-
-Results with the flight logging, bench mode and camera changes (2026-11-05, dataflash
-`00000021.BIN`, run logs `sitl-lock`, `sitl-lostlock`, `sitl-killed`):
-
-- **Lock → release:** centred from 2.47 m to 0.07 m at 7.63–7.65 m and locked after 2 s, about
-  4.4 s in. It handed back at item 7. The FC released (`servo7_raw 0 -> 1900`), continued at item 8,
-  then RTL'd and landed. Summary: `handover locked, release confirmed`.
-- **Lost lock (`--sim-hide-after 3`):** the target vanished 1.9 m off. Commands went to zero, and
-  it held at 7.63 m for 10 s, then handed back at item 8. The FC went 5 → 8 without running the
-  release item. Summary: `gave_up, release not attempted`. (Servo 7 was left at 1900 from the run
-  before, so this run shows the skip only in the mission log: reset it first.)
-- **Jetson killed (`handover_fallback_test.waypoints`, Ctrl-C 3.5 s into the handover):** the FC
-  kept flying the last velocity setpoint (0.5 m/s) for about 3 s (`GUID_TIMEOUT`), about 1.9 m,
-  then held at 7.63 m. It jumped to item 8 exactly 15.0 s after GuidedEnable, then RTL'd and
-  landed. Servo 7 stayed at 1100.
-- The Jetson's logs end at the kill, so the FC's fallback has to be checked in the dataflash log.
-  The `wall_time` column jumped backwards twice in the lock run (WSL2 clock correction). `t_s` is
-  monotonic and was unaffected.
-
-**Real camera against SITL** (sign check without flying): run the Jetson code without
-`--sim-target`, pointed at SITL on the laptop (`--device tcp:<laptop-ip>:5762`; SITL must accept
-connections from the Jetson's network). Fly SITL to the handover and move the real target. The
-logged `fwd`/`right` and commanded directions should match. SITL won't respond to the target, so
-expect lost-lock or limit fallbacks; this run is only about directions.
-
-Earlier SITL results (2026-11-02) were for the previous flow, where the Jetson descended and
-released itself.
-
-**Found and fixed during that testing:** the Jetson code used to quit when ArduPilot auto-disarmed
-on the ground before takeoff (`DISARM_DELAY`). It now only stops waiting on a disarm after the
-vehicle has flown.
+SITL testing lives in `drone_controller/`: ArduPilot SITL and this code both run on the Jetson,
+and Mission Planner on the laptop flies the mission, as for a real flight. Its README has the
+SITL missions, the commands, and the SITL results so far.
 
 ## Hardware test order
 
@@ -308,7 +232,9 @@ Don't move on until each stage passes. Keep every stage's log files.
    the nose gives fwd > 0; moving it right gives right > 0. The commanded velocity points the same
    way. Tilt the drone: the Cube's roll/pitch show in the handover CSV, and the offset corrects
    for them. Measure where the image edges fall on the ground at that height, against 65° × 39.4°.
-6. **Real camera against SITL** (above), then **flights**, in order: no target and no payload
+6. **SITL rehearsal on the Jetson** (`drone_controller`): lock → release, lost lock, and the
+   Jetson killed, with the same Mission Planner steps you'll use in the field. Then **flights**,
+   in order: no target and no payload
    (expect lost lock, hand-back past the release, servo 7 unchanged); pilot takeover to LOITER
    (expect `pilot_takeover`, Jetson stops at once); target without payload (expect lock, FC
    release, mission continues); then with payload.
@@ -320,10 +246,10 @@ release. That's safe, but the safety pilot should expect the hover.
 ## Tests
 
 ```bash
-python3 -m pytest 2026/mission_controller/tests -v
+python3 -m pytest 2026/mission_controller/tests 2026/drone_controller/tests -v
 ```
 
-The tests run without hardware or SITL. They include closed-loop handover runs against a
+The tests run anywhere (laptop or Jetson), without hardware or SITL. They include closed-loop handover runs against a
 simulated `NAV_GUIDED_ENABLE` vehicle that handles hand-back like ArduPilot:
 - lock → FC release;
 - lost lock → release skipped;
@@ -336,8 +262,10 @@ simulated `NAV_GUIDED_ENABLE` vehicle that handles hand-back like ArduPilot:
 - link loss;
 - bench mode, which sends nothing.
 
-They also run whole sessions through `run_flight.main()`: a check-only run, a full simulated
-flight, bench mode, and a missing camera. Each checks the log files it writes. They also cover the
-finding the handover in the mission, the Cube settings report, the camera maths and capture start-up, the per-run log
-files and telemetry recorder, and the copied Link, command and param tests. Tests never write
-into `logs/`. `test_camera.py` is skipped where OpenCV isn't installed.
+They also run whole sessions through `run_flight.main()`: a check-only run, bench mode, a missing
+camera, a network link and a non-Jetson host (both refused). Each checks the log files it writes.
+They also cover finding the handover in the mission, the Cube settings report, the camera maths
+and capture start-up, the per-run log files and telemetry recorder, and the Link, command and
+param code. `drone_controller/tests` runs whole SITL sessions through `run_sitl.main()` (lock →
+release, lost lock, ...). Tests never write into `logs/`. `test_camera.py` is skipped where OpenCV
+isn't installed.

@@ -1,4 +1,6 @@
-"""Autopilot parameter reads/writes over a Link (copied from drone_simulator/vehicle/params.py).
+"""Autopilot parameter reads/writes over a Link.
+
+Copied from 2025/drone_simulator_archive/vehicle/params.py.
 
 ArduPilot 4.7 renamed many parameters (e.g. ``SYSID_MYGCS`` -> ``MAV_GCS_SYSID``),
 so reads take several candidate names and return the first one in order that

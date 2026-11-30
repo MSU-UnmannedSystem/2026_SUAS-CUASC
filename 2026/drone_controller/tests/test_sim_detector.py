@@ -3,9 +3,8 @@ import time
 
 import pytest
 
-from mission_controller import run_flight
 from mission_controller.guidance.camera_geometry import pixel_to_ground_offset
-from mission_controller.sitl.sim_detector import SimTargetDetector
+from drone_controller.sim_detector import SimTargetDetector
 
 from link_fakes import FakeLink, attitude, position
 
@@ -58,20 +57,3 @@ def test_hide_after_simulates_lost_lock():
     assert det.detect() is not None
     time.sleep(0.25)
     assert det.detect() is None
-
-
-def test_sim_target_refused_on_serial(monkeypatch, tmp_path):
-    link = FakeLink(device="/dev/ttyTHS1")
-    closed = []
-    link.close = lambda: closed.append(True)
-    monkeypatch.setattr(run_flight.Link, "connect", staticmethod(lambda config: link))
-    assert run_flight.main(["--sim-target", "35.061,-118.157", "--log-dir", str(tmp_path)]) == 1
-    assert closed
-    assert link.calls == []
-
-
-@pytest.mark.parametrize("argv", [["--sim-target", "35.0"], ["--sim-target", "a,b"],
-                                  ["--sim-hide-after", "5"]])
-def test_sim_argument_validation(argv):
-    with pytest.raises(SystemExit):
-        run_flight.main(argv)

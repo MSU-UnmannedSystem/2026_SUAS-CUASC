@@ -4,7 +4,7 @@ SITL has no camera, so this detector computes where a target at a known
 lat/lon would appear in a straight-down camera (image top = nose), from the
 vehicle's own GLOBAL_POSITION_INT and ATTITUDE. It inverts
 guidance.camera_geometry.pixel_to_ground_offset, so guidance sees the same
-pixels a real camera would. For SITL only: run_flight refuses it on a serial link.
+pixels a real camera would. Used by run_sitl.py (SITL only).
 """
 
 import logging

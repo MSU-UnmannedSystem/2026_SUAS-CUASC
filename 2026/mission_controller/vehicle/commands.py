@@ -1,6 +1,6 @@
 """Vehicle commands for the flight-time mission controller.
 
-Copied from drone_simulator/vehicle/commands.py and trimmed: on a real flight
+Copied from 2025/drone_simulator_archive/vehicle/commands.py and trimmed: on a real flight
 the pilot / Mission Planner arms, takes off and runs AUTO, so the Jetson never
 arms, takes off or changes mode. It only sends COMMAND_LONGs (DO_SET_SERVO,
 DO_SET_MISSION_CURRENT), velocity setpoints during a NAV_GUIDED_ENABLE
