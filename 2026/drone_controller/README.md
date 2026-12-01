@@ -65,7 +65,9 @@ Laptop on the `UAS-Jetson` Wi-Fi. Use `tmux` on the Jetson so a dropped SSH does
    ```bash
    python3 drone_controller/run_sitl.py --name sitl-lock
    ```
-   Wait for `READY` and "Waiting for AUTO to reach NAV_GUIDED_ENABLE".
+   Wait for `READY` and "Waiting for AUTO to reach NAV_GUIDED_ENABLE". Start it **after** the
+   mission is written: it reads the mission once, at start, to find the handover items. If you
+   re-upload the mission, restart it.
 5. **Fly it from Mission Planner:** mode GUIDED → Arm → right-click the map → Takeoff (15 m) → at
    ~15 m, mode AUTO. The FC flies to the target and descends to 7.62 m; the Jetson centres, hands
    back, the FC releases (servo 7 → 1900) and finishes the mission.

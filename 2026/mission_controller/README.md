@@ -134,6 +134,10 @@ python3 mission_controller/run_flight.py --bench --bench-alt 1.5    # on the gro
 python3 mission_controller/run_flight.py --name field-test-1        # flight
 ```
 
+Start it **after** the mission is uploaded: it reads the mission once, at start, to find the
+handover items. Started first, it finds no `GUIDED_ENABLE` and only records the flight. If you
+re-upload the mission, restart it.
+
 - **`--check-only`:** connects, downloads the mission and logs the handover it found, reads and
   logs the Cube's settings (with warnings), prints `CHECK DONE` and exits. It doesn't open the
   camera. Use it to test the link.
