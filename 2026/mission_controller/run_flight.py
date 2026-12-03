@@ -1,4 +1,4 @@
-"""Jetson entry point for a real flight.
+"""Jetson entry point for a real flight on the Cube (hardware only).
 
 The pilot / Mission Planner uploads the mission, arms, takes off and starts
 AUTO; the FC flies to the target and down to the drop altitude. This script
@@ -21,8 +21,8 @@ flight_log.py), named ``<date>_<time>_<name>``::
 ``--bench`` runs guidance against the real Cube and camera on the ground, using
 ``--bench-alt`` as the height, and sends nothing (no setpoints, no hand-back).
 
-SITL only (no camera): ``--device tcp:127.0.0.1:5762 --sim-target LAT,LON`` replaces
-the camera with a simulated target at LAT,LON (see sitl/). Refused on a serial device.
+It runs only on the Jetson, and only over a serial port. For ArduPilot SITL use
+``drone_controller/run_sitl.py``, which runs this same code against SITL.
 """
 
 import argparse
@@ -31,7 +31,7 @@ import os
 import platform
 import sys
 import time
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from pymavlink.dialects.v20.ardupilotmega import MAV_MODE_FLAG_SAFETY_ARMED
 
@@ -47,8 +47,24 @@ from mission_controller.vehicle.link import (  # noqa: E402
     Link, LinkConfig, LinkStreamError, LinkTimeoutError)
 from mission_controller.vehicle.mission import (  # noqa: E402
     HandoverPlan, MissionError, download_items, find_handover)
+from mission_controller.vision.detector import TargetDetector  # noqa: E402
 
 logger = logging.getLogger("run_flight")
+
+# Builds the run's target detector once the FC is connected; raises RuntimeError
+# if the camera fails its check.
+DetectorFactory = Callable[[Link, HandoverConfig], TargetDetector]
+
+
+def on_jetson() -> bool:
+    """True on an NVIDIA Jetson (L4T writes /etc/nv_tegra_release)."""
+    if os.path.exists("/etc/nv_tegra_release"):
+        return True
+    try:
+        with open("/proc/device-tree/model", "rb") as f:
+            return b"jetson" in f.read().lower()
+    except OSError:
+        return False
 
 # SERVOn_FUNCTION values for which ArduPilot honours MAV_CMD_DO_SET_SERVO
 # (AP_ServoRelayEvents::do_set_servo): disabled, RCPassThru, sprayer pump and
@@ -219,6 +235,30 @@ def check_camera(detector, config: HandoverConfig) -> None:
                        config.camera_vfov_deg)
 
 
+def open_camera(config: HandoverConfig) -> TargetDetector:
+    """Opens the camera and checks it delivers frames; closes it again if it doesn't.
+
+    Raises:
+        RuntimeError: No frame within ``config.camera_startup_timeout_s``.
+    """
+    # Imported here so --check-only works without OpenCV.
+    from mission_controller.vision.camera import VisionPipeline
+    camera = VisionPipeline(camera_index=config.camera_index, target_type=config.target_type,
+                            width=config.camera_width_px, height=config.camera_height_px,
+                            fourcc=config.camera_fourcc)
+    try:
+        check_camera(camera, config)
+    except RuntimeError:
+        camera.close()
+        raise
+    return camera
+
+
+def camera_detector(link: Link, config: HandoverConfig) -> TargetDetector:
+    """Hardware: the real camera finds the target."""
+    return open_camera(config)
+
+
 def run_bench(link: Link, detector, plan: Optional[HandoverPlan], config: HandoverConfig,
               bench_alt_m: float, trace) -> None:
     """Runs guidance on the ground against the real Cube and camera, sending nothing. Ctrl-C ends it."""
@@ -244,7 +284,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     defaults = HandoverConfig()
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--device", default=defaults.device)
+    parser.add_argument("--device", default=defaults.device,
+                        help="the Cube's serial port (default %(default)s)")
     parser.add_argument("--baud", type=int, default=defaults.baud)
     parser.add_argument("--camera", type=_camera_arg, default=defaults.camera_index,
                         help="camera index or device path (default %(default)s = /dev/video0)")
@@ -256,35 +297,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="--bench only: camera height above the target, in m "
                              "(default: the drop altitude)")
     parser.add_argument("--name", default=None,
-                        help="label for this run's log files (default: flight, check, bench "
-                             "or sitl)")
+                        help="label for this run's log files (default: flight, check or bench)")
     parser.add_argument("--log-dir", default=flight_log.DEFAULT_LOG_DIR,
                         help="folder for the log files (default: mission_controller/logs)")
-    parser.add_argument("--sim-target", metavar="LAT,LON", default=None,
-                        help="SITL only: simulated target position instead of the camera")
-    parser.add_argument("--sim-hide-after", type=float, default=None, metavar="S",
-                        help="SITL only: hide the simulated target S s after first seeing it")
     args = parser.parse_args(argv)
-    sim_target = None
-    if args.sim_target is not None:
-        try:
-            sim_target = tuple(float(v) for v in args.sim_target.split(","))
-        except ValueError:
-            sim_target = ()
-        if len(sim_target) != 2:
-            parser.error("--sim-target must be LAT,LON")
-    elif args.sim_hide_after is not None:
-        parser.error("--sim-hide-after needs --sim-target")
-    if args.bench and (args.check_only or sim_target is not None):
-        parser.error("--bench can't be combined with --check-only or --sim-target")
+    if args.bench and args.check_only:
+        parser.error("--bench can't be combined with --check-only")
     if args.bench_alt is not None and (not args.bench or args.bench_alt <= 0):
         parser.error("--bench-alt needs --bench and must be > 0")
+    name = "check" if args.check_only else "bench" if args.bench else "flight"
+    return run_session(args, name, camera_detector, sitl=False)
 
-    name = args.name or ("check" if args.check_only else "bench" if args.bench
-                         else "sitl" if sim_target is not None else "flight")
-    run_log = flight_log.RunLog.start(args.log_dir, name)
+
+def run_session(args: argparse.Namespace, default_name: str, make_detector: DetectorFactory,
+                sitl: bool) -> int:
+    """Runs one session (hardware or SITL) on the Jetson, with its own log files.
+
+    Args:
+        args: Parsed arguments: device, baud, camera, check_only, bench, bench_alt,
+            name and log_dir.
+        default_name: Label for the log files when ``args.name`` isn't set.
+        make_detector: Builds the target detector (after the camera check).
+        sitl: True for ArduPilot SITL (network link), False for the Cube (serial).
+
+    Returns:
+        The process exit code.
+    """
+    if not on_jetson():
+        print("This runs on the Jetson only (no /etc/nv_tegra_release here). SSH into the "
+              "Jetson and run it there.", file=sys.stderr)
+        return 2
+    run_log = flight_log.RunLog.start(args.log_dir, args.name or default_name)
     try:
-        return _run(args, sim_target, run_log)
+        return _run(args, run_log, make_detector, sitl)
     finally:
         written = [p for p in (run_log.log_path, run_log.telemetry_path, run_log.handover_path)
                    if os.path.exists(p)]
@@ -292,10 +337,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_log.close()
 
 
-def _run(args: argparse.Namespace, sim_target, run_log: flight_log.RunLog) -> int:
+def _run(args: argparse.Namespace, run_log: flight_log.RunLog, make_detector: DetectorFactory,
+         sitl: bool) -> int:
     config = HandoverConfig(device=args.device, baud=args.baud, camera_index=args.camera)
     logger.info("Run log: %s", run_log.log_path)
-    logger.info("Arguments: %s", vars(args))
+    logger.info("%s run. Arguments: %s", "SITL" if sitl else "Hardware", vars(args))
     logger.info("Config: %s", config)
     logger.info("Host %s, Python %s", platform.node(), platform.python_version())
     logger.info("Drop alt %.2f m (FC releases servo %d -> %d us) | max %.1f m/s | "
@@ -305,10 +351,16 @@ def _run(args: argparse.Namespace, sim_target, run_log: flight_log.RunLog) -> in
     try:
         link = Link.connect(LinkConfig(config.device, baud=config.baud))
     except (LinkTimeoutError, LinkStreamError, OSError) as e:  # OSError covers SerialException
-        logger.error("Could not connect to the Cube on %s: %s", config.device, e)
+        logger.error("Could not connect to the %s on %s: %s", "SITL" if sitl else "Cube",
+                     config.device, e)
         return 1
-    if sim_target is not None and link.is_serial:
-        logger.error("--sim-target is for SITL only; refusing on serial device %s", config.device)
+    if link.is_serial == sitl:
+        if sitl:
+            logger.error("drone_controller is for SITL over the network; refusing serial device "
+                         "%s (use mission_controller for the Cube)", config.device)
+        else:
+            logger.error("mission_controller is for the Cube over a serial port; refusing %s "
+                         "(use drone_controller for SITL)", config.device)
         link.close()
         return 1
     detector = None
@@ -323,24 +375,9 @@ def _run(args: argparse.Namespace, sim_target, run_log: flight_log.RunLog) -> in
         logger.info("Mode %s, %s", commands.current_mode(link),
                     "armed" if is_armed(link.latest("HEARTBEAT")) else "disarmed")
 
-        if sim_target is not None:
-            from mission_controller.sitl.sim_detector import SimTargetDetector
-            detector = SimTargetDetector(link, sim_target[0], sim_target[1],
-                                         config.camera_hfov_deg, config.camera_vfov_deg,
-                                         hide_after_s=args.sim_hide_after)
-            logger.warning("SITL: simulated target at %.7f, %.7f%s", sim_target[0],
-                           sim_target[1], "" if args.sim_hide_after is None
-                           else " (hidden after %.0f s)" % args.sim_hide_after)
-        elif not args.check_only:
-            # Imported here so --check-only works without OpenCV.
-            from mission_controller.vision.camera import VisionPipeline
-            detector = VisionPipeline(camera_index=config.camera_index,
-                                      target_type=config.target_type,
-                                      width=config.camera_width_px,
-                                      height=config.camera_height_px,
-                                      fourcc=config.camera_fourcc)
+        if not args.check_only:
             try:
-                check_camera(detector, config)
+                detector = make_detector(link, config)
             except RuntimeError as e:
                 logger.error("CAMERA FAILED: %s", e)
                 return 1

@@ -2,8 +2,8 @@
 
 The mission is planned, checked and uploaded from Mission Planner, so the
 Jetson never uploads and doesn't validate it. It downloads the mission
-(MAVLink mission protocol, copied from drone_simulator/vehicle/upload.py) only
-to find the items it hands back at: NAV_GUIDED_ENABLE, the release
+(MAVLink mission protocol, copied from
+2025/drone_simulator_archive/vehicle/upload.py) only to find the items it hands back at: NAV_GUIDED_ENABLE, the release
 DO_SET_SERVO, and the NAV item to resume at.
 """
 
