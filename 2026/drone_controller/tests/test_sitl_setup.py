@@ -175,3 +175,36 @@ def test_start_script_refuses_off_the_jetson():
                             text=True, timeout=30)
     assert result.returncode == 2
     assert "Jetson only" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_one_command_launcher_is_valid_bash_and_executable():
+    script = PACKAGE / "sitl_up.sh"
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    assert os.access(script, os.X_OK)
+
+
+def test_one_command_launcher_waits_on_the_jetson_port():
+    script = (PACKAGE / "sitl_up.sh").read_text()
+    assert "PORT=%s" % sitl_config.SITL_DEVICE.rsplit(":", 1)[1] in script
+
+
+@pytest.mark.skipif(os.path.exists("/etc/nv_tegra_release") or shutil.which("bash") is None,
+                    reason="only off the Jetson")
+def test_one_command_launcher_refuses_off_the_jetson():
+    result = subprocess.run(["bash", str(PACKAGE / "sitl_up.sh"), "--wipe"],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2
+    assert "Jetson only" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("ss") is None,
+                    reason="needs bash and ss")
+def test_one_command_launcher_gives_up_when_sitl_never_starts():
+    if subprocess.run("ss -ltn | grep -q ':5763 '", shell=True).returncode == 0:
+        pytest.skip("something is already listening on 5763")
+    result = subprocess.run(["bash", str(PACKAGE / "sitl_up.sh"), "__runner"],
+                            capture_output=True, text=True, timeout=30,
+                            env=dict(os.environ, SITL_WAIT_S="1"))
+    assert result.returncode == 1
+    assert "didn't open port 5763" in result.stderr

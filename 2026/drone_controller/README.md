@@ -51,6 +51,22 @@ The Jetson needs internet for this (Ethernet, or campus Wi-Fi instead of its hot
 
 Laptop on the `UAS-Jetson` Wi-Fi. Use `tmux` on the Jetson so a dropped SSH doesn't stop anything.
 
+**One command (replaces steps 1 and 4):** from `2026` on the Jetson,
+```bash
+./drone_controller/sitl_up.sh --name sitl-lock
+```
+starts SITL in the top half of a tmux window and, once SITL is listening on SERIAL2, the Jetson
+code (`run_sitl.py`) in the bottom half. `--wipe` and `--home LAT,LON,ALT,HEADING` go to SITL;
+every other option goes to `run_sitl.py` (`--target`, `--hide-after`, `--check-only`, ...).
+Detach with Ctrl-b then d, reattach with `tmux attach -t sitl`, stop both with
+`tmux kill-session -t sitl`. Then do steps 2, 3 and 5 from Mission Planner. For the competition
+mission (`comp_handover.waypoints`), start SITL at the competition field instead:
+```bash
+./drone_controller/sitl_up.sh --wipe --home 35.0510337,-118.1547681,837.58,0 --target 35.049565,-118.151335 --name sitl-comp
+```
+
+Or start them separately:
+
 1. **Start SITL** (Jetson, terminal 1, from the `2026` folder):
    ```bash
    ./drone_controller/start_sitl.sh
