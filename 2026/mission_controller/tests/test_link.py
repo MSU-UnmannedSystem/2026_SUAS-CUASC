@@ -1,3 +1,8 @@
+"""!
+@file
+@brief Link against a fake pymavlink connection: connect, reader, heartbeat, streams, reconnect.
+"""
+
 import collections
 import errno
 import logging
@@ -9,14 +14,22 @@ import pytest
 from pymavlink import mavutil
 
 from mission_controller.vehicle.link import (
-    Link, LinkConfig, LinkStreamError, LinkTimeoutError)
+    Link, LinkConfig, LinkStreamError, LinkTimeoutError, is_network_device)
 from mission_controller.vehicle.dialect import mavlink
 
+## Logger name of the link module.
 LINK_LOGGER = "mission_controller.vehicle.link"
 
 
 def make_heartbeat(sysid, compid, mav_type, autopilot):
-    """Encodes and re-parses a HEARTBEAT so its header carries sysid/compid."""
+    """!
+    @brief Encodes and re-parses a HEARTBEAT so its header carries sysid/compid.
+    @param sysid      Sender system ID.
+    @param compid     Sender component ID.
+    @param mav_type   MAV_TYPE.
+    @param autopilot  MAV_AUTOPILOT.
+    @return The parsed message.
+    """
     encoder = mavlink.MAVLink(None, srcSystem=sysid, srcComponent=compid)
     msg = encoder.heartbeat_encode(mav_type, autopilot, 0, 0, mavlink.MAV_STATE_STANDBY)
     buf = msg.pack(encoder)
@@ -26,25 +39,52 @@ def make_heartbeat(sysid, compid, mav_type, autopilot):
 
 
 def gcs_heartbeat():
+    """!
+    @brief A heartbeat from Mission Planner (sysid 255, compid 190).
+    @return The message.
+    """
     return make_heartbeat(255, 190, mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID)
 
 
 def copter_heartbeat(sysid=1):
+    """!
+    @brief A heartbeat from an ArduCopter autopilot.
+    @param sysid  Sender system ID.
+    @return The message.
+    """
     return make_heartbeat(sysid, 1, mavlink.MAV_TYPE_QUADROTOR, mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA)
 
 
 class FakeMav:
-    """Stands in for master.mav: records sends and detects overlapping calls."""
+    """!
+    @brief Stands in for master.mav: records sends and detects overlapping calls.
+    """
 
     def __init__(self, send_delay=0.0, on_send=None):
+        """!
+        @param send_delay  Seconds each send takes (to provoke overlaps).
+        @param on_send     Called as `on_send(name, args, kwargs)` after each send, or None.
+        """
+        ## Seconds each send takes.
         self.send_delay = send_delay
+        ## Callback after each send, or None.
         self.on_send = on_send
+        ## (name, args, kwargs) of every send.
         self.sent = []
+        ## True if two sends ever ran at the same time.
         self.overlap_detected = False
+        ## Sends in progress.
         self._active = 0
+        ## Guards _active.
         self._guard = threading.Lock()
 
     def _record(self, name, args, kwargs):
+        """!
+        @brief Records one send, noting any overlap with another.
+        @param name    Send method name.
+        @param args    Its positional arguments.
+        @param kwargs  Its keyword arguments.
+        """
         with self._guard:
             self._active += 1
             if self._active > 1:
@@ -60,49 +100,98 @@ class FakeMav:
             self.on_send(name, args, kwargs)
 
     def heartbeat_send(self, *args, **kwargs):
+        """!
+        @brief Records a HEARTBEAT send.
+        """
         self._record("heartbeat_send", args, kwargs)
 
     def command_long_send(self, *args, **kwargs):
+        """!
+        @brief Records a COMMAND_LONG send.
+        """
         self._record("command_long_send", args, kwargs)
 
     def heartbeat_encode(self, *args, **kwargs):
+        """!
+        @brief Not a send method: Link must never call it.
+        """
         raise AssertionError("not a send method; Link must not call it")
 
     def count(self, name):
+        """!
+        @brief Number of sends of one method.
+        @param name  Send method name.
+        @return The count.
+        """
         return sum(1 for sent in list(self.sent) if sent[0] == name)
 
 
 class FakeMaster:
-    """Minimal mavfile: serves queued messages, then optionally repeats one forever.
+    """!
+    @brief Minimal mavfile: serves queued messages, then optionally repeats one forever.
 
     Tests push more messages with feed() and simulate a dead port with fail().
     """
 
     def __init__(self, messages=(), repeat=None, repeat_interval=0.02, send_delay=0.0,
                  on_send=None):
+        """!
+        @param messages         Messages to serve first, in order.
+        @param repeat           Message served forever once the queue is empty, or None.
+        @param repeat_interval  Seconds between repeats.
+        @param send_delay       Passed to FakeMav.
+        @param on_send          Passed to FakeMav.
+        """
+        ## Messages still to serve.
         self.queue = collections.deque(messages)
+        ## Message served forever once the queue is empty, or None.
         self.repeat = repeat
+        ## Seconds between repeats.
         self.repeat_interval = repeat_interval
+        ## The fake `mav` that records sends.
         self.mav = FakeMav(send_delay=send_delay, on_send=on_send)
+        ## Set by Link._set_target().
         self.target_system = 0
+        ## Set by Link._set_target().
         self.target_component = 0
+        ## Number of close() calls.
         self.close_calls = 0
+        ## Arguments the factory opened it with.
         self.open_kwargs = None
+        ## (type, blocking, timeout) of every recv_match() call.
         self.recv_calls = []
+        ## Raised by recv_match() once set (a dead port).
         self.error = None
+        ## Wakes recv_match() on feed() / fail().
         self._cv = threading.Condition()
 
     def feed(self, *msgs):
+        """!
+        @brief Queues messages to serve.
+        @param msgs  pymavlink messages.
+        """
         with self._cv:
             self.queue.extend(msgs)
             self._cv.notify_all()
 
     def fail(self, error):
+        """!
+        @brief Makes recv_match() raise from now on.
+        @param error  The exception to raise.
+        """
         with self._cv:
             self.error = error
             self._cv.notify_all()
 
     def recv_match(self, condition=None, type=None, blocking=False, timeout=None):
+        """!
+        @brief Like mavfile.recv_match(): the next queued message, the repeat, or None.
+        @param condition  Ignored.
+        @param type       Recorded only (no filtering).
+        @param blocking   Recorded only.
+        @param timeout    Longest wait for a message, seconds.
+        @return A message or None.
+        """
         self.recv_calls.append((type, blocking, timeout))
         with self._cv:
             if self.repeat is None:
@@ -116,14 +205,19 @@ class FakeMaster:
             return self.repeat
         return None
 
-    def mode_mapping(self):
-        return {"STABILIZE": 0, "AUTO": 3, "GUIDED": 4}
-
     def close(self):
+        """!
+        @brief Counts the close.
+        """
         self.close_calls += 1
 
 
 def factory_for(master):
+    """!
+    @brief A connection factory that always returns `master` and records its arguments.
+    @param master  The FakeMaster.
+    @return The factory.
+    """
     def factory(device, **kwargs):
         master.open_kwargs = dict(device=device, **kwargs)
         return master
@@ -213,6 +307,12 @@ def test_send_forwards_args():
 
 
 def _hammer(target, n_threads=8, calls_each=5):
+    """!
+    @brief Calls `target` from many threads at once.
+    @param target      Callable with no arguments.
+    @param n_threads   Number of threads.
+    @param calls_each  Calls per thread.
+    """
     barrier = threading.Barrier(n_threads)
 
     def worker():
@@ -298,11 +398,22 @@ def make_msg(sysid, compid, name, *fields):
 
 
 def position(lat_deg, sysid=1):
+    """!
+    @brief A GLOBAL_POSITION_INT at a latitude.
+    @param lat_deg  Latitude, degrees.
+    @param sysid    Sender system ID.
+    @return The message.
+    """
     return make_msg(sysid, 1, "global_position_int",
                     1000, int(lat_deg * 1e7), int(-118.15 * 1e7), 100000, 16000, 0, 0, 0, 9000)
 
 
 def mission_request(seq):
+    """!
+    @brief A MISSION_REQUEST addressed to the Jetson.
+    @param seq  Requested item.
+    @return The message.
+    """
     return make_msg(1, 1, "mission_request", 255, 191, seq)
 
 
@@ -314,10 +425,22 @@ def latest(link, msg_type):
 
 
 def alive(thread):
+    """!
+    @brief Whether a thread exists and is running.
+    @param thread  A thread or None.
+    @return True if alive.
+    """
     return thread is not None and thread.is_alive()
 
 
 def wait_until(predicate, timeout=2.0, interval=0.01):
+    """!
+    @brief Polls `predicate` until it is true or the timeout passes.
+    @param predicate  Callable returning a bool.
+    @param timeout    Longest wait, seconds.
+    @param interval   Polling period, seconds.
+    @return The last value of `predicate()`.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -326,13 +449,11 @@ def wait_until(predicate, timeout=2.0, interval=0.01):
     return predicate()
 
 
-def test_connect_heartbeat_is_cached_and_mode_mapping_delegates():
+def test_connect_heartbeat_is_cached():
     master = FakeMaster([copter_heartbeat()])
     with connect(master) as link:
         assert link.is_up
         assert latest(link, "HEARTBEAT").get_srcSystem() == 1
-        mapping = link.mode_mapping()
-        assert mapping is not None and mapping["AUTO"] == 3
     assert not link.is_up
 
 
@@ -496,14 +617,18 @@ def test_close_stops_both_threads_quickly():
     ("udpin:0.0.0.0:14550", False),
     ("tcp:127.0.0.1:5760", False),
     ("TCP:127.0.0.1:5760", False),
+    (" tcp:127.0.0.1:5763", False),
+    ("mcast:", False),
 ])
 def test_is_serial(device, serial):
     link = Link(FakeMaster(), LinkConfig(device=device))
     assert link.is_serial is serial
+    assert is_network_device(device) is not serial
 
 
 # --- stream requests ----------------------------------------------------------
 
+## MAV_CMD_SET_MESSAGE_INTERVAL.
 SET_INTERVAL = mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
 
 
@@ -680,19 +805,39 @@ def test_other_systems_do_not_count_as_autopilot_traffic():
 
 
 class _ClosedSocket:
+    """!
+    @brief A socket whose peer has closed (recv returns b"") or that fails.
+    """
+
     def __init__(self, error=None):
+        """!
+        @param error  Raised by recv() if set; otherwise recv() returns b"".
+        """
+        ## Raised by recv() if set.
         self.error = error
 
     def recv(self, n):
+        """!
+        @brief Like socket.recv().
+        @param n  Ignored.
+        @return b"" (peer closed).
+        """
         if self.error is not None:
             raise self.error
         return b""  # peer closed
 
     def close(self):
-        pass
+        """!
+        @brief Nothing to close.
+        """
 
 
 def make_tcp_master(sock):
+    """!
+    @brief A pymavlink mavtcp connection on a fake socket.
+    @param sock  The fake socket.
+    @return The connection.
+    """
     tcp = object.__new__(mavutil.mavtcp)  # no real socket
     tcp.port = sock
     tcp.address = ("127.0.0.1", 5760)

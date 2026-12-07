@@ -1,3 +1,8 @@
+"""!
+@file
+@brief The SITL target simulation inverts the guidance camera geometry.
+"""
+
 import math
 import time
 
@@ -8,7 +13,9 @@ from drone_controller.sim_detector import SimTargetDetector
 
 from link_fakes import FakeLink, attitude, position
 
+## The simulated target.
 LAT, LON = 35.0610, -118.1570
+## Metres per degree of latitude.
 M_PER_DEG = 111319.5
 
 

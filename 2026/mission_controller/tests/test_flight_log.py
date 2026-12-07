@@ -10,6 +10,7 @@ from mission_controller import flight_log
 
 from link_fakes import FakeLink, NavGuidedVehicle, statustext
 
+## A fixed run time for file names.
 WHEN = datetime.datetime(2026, 11, 5, 14, 32, 10)
 
 
@@ -96,3 +97,40 @@ def test_recorder_survives_errors(tmp_path):
     assert recorder.is_alive()
     recorder.stop()
     assert not recorder.is_alive()
+
+
+def test_written_lists_only_files_that_exist(tmp_path):
+    run = flight_log.RunLog(str(tmp_path / "2026-11-05_14-32-10_flight"))
+    assert run.written() == []
+    for path in (run.log_path, run.handover_path):
+        open(path, "w").close()
+    assert run.written() == [run.log_path, run.handover_path]
+
+
+def test_close_is_idempotent_and_detaches_handlers(tmp_path):
+    root = logging.getLogger()
+    before = list(root.handlers)
+    run = flight_log.RunLog.start(str(tmp_path), "flight", now=WHEN)
+    assert len(root.handlers) == len(before) + 2
+    run.close()
+    run.close()
+    assert root.handlers == before
+
+
+def test_recorder_row_is_blank_without_telemetry(tmp_path):
+    recorder = flight_log.TelemetryRecorder(FakeLink(), str(tmp_path / "t.csv"), 7)
+    row = recorder.sample()
+    recorder.stop()
+    assert row["mode"] is None and row["armed"] is None and row["lat_deg"] is None
+    assert row["heartbeat_age_s"] == 9999.0
+    assert row["release_servo_us"] is None
+
+
+def test_csv_log_ignores_writes_after_close(tmp_path):
+    log = flight_log.CsvLog(str(tmp_path / "x.csv"), ("a",))
+    log.write({"a": 1})
+    log.close()
+    log.write({"a": 2})
+    log.close()
+    with open(log.path) as f:
+        assert list(csv.DictReader(f))[0]["a"] == "1" and log.rows == 1

@@ -1,4 +1,8 @@
-import logging
+"""!
+@file
+@brief COMMAND_LONG retries and rejections, mission hand-back, velocity setpoints and state reads.
+"""
+
 import time
 
 import pytest
@@ -8,7 +12,7 @@ from mission_controller.vehicle.commands import (
     CommandDenied, CommandTimeout, StateNotReached)
 from mission_controller.vehicle.dialect import mavlink
 from link_fakes import (
-    FakeLink, ack, heartbeat, later, mission_current, servo_output, statustext)
+    FakeLink, ack, heartbeat, later, mission_current, statustext)
 
 
 # --- command_long -----------------------------------------------------------
@@ -94,78 +98,28 @@ def test_command_long_validates_arguments():
     assert link.sent == []
 
 
-# --- set_servo / send_position_target / current_mode ------------------------------
+# --- state reads: current_mode / is_armed -------------------------------------------
 
 
-class ServoBench:
-    """Vehicle whose servo outputs follow DO_SET_SERVO (unless ``stuck``)."""
-
-    def __init__(self, link, stuck=False, result=mavlink.MAV_RESULT_ACCEPTED):
-        self.link = link
-        self.outputs = {}
-        self.stuck = stuck
-        self.result = result
-        link.responder = self.respond
-
-    def respond(self, link, sent):
-        if sent.command == mavlink.MAV_CMD_DO_SET_SERVO:
-            if self.result == mavlink.MAV_RESULT_ACCEPTED and not self.stuck:
-                self.outputs[int(sent.params[0])] = int(sent.params[1])
-            link.deliver(ack(sent.command, self.result))
-
-    def tick(self):
-        self.link.deliver(servo_output(**{"servo%d_raw" % ch: pwm
-                                          for ch, pwm in self.outputs.items()}))
-
-
-def test_set_servo_verified_from_servo_output_raw(background):
+def test_is_armed_reads_the_latest_heartbeat():
     link = FakeLink()
-    bench = ServoBench(link)
-    background(bench.tick, period_s=0.05)
-    time.sleep(0.1)
-    commands.set_servo(link, 6, 1900)
-    assert link.sent[0].command == mavlink.MAV_CMD_DO_SET_SERVO
-    assert link.sent[0].params[:2] == [6.0, 1900.0]
+    assert commands.is_armed(link) is None                 # no heartbeat yet
+    link.deliver(heartbeat("AUTO", armed=False))
+    assert commands.is_armed(link) is False
+    link.deliver(heartbeat("AUTO", armed=True))
+    assert commands.is_armed(link) is True
 
 
-def test_set_servo_not_streaming_only_warns(caplog):
+def test_is_armed_ignores_other_systems():
     link = FakeLink()
-    ServoBench(link)
-    with caplog.at_level(logging.WARNING, logger=commands.__name__):
-        commands.set_servo(link, 7, 1900)
-    assert any("unverified" in r.getMessage() for r in caplog.records)
+    link.deliver(heartbeat("AUTO", armed=True, sysid=42))  # e.g. another vehicle
+    assert commands.is_armed(link) is None
 
 
-def test_set_servo_mismatch_raises(background):
-    link = FakeLink()
-    bench = ServoBench(link, stuck=True)
-    background(bench.tick, period_s=0.05)
-    time.sleep(0.1)
-    with pytest.raises(StateNotReached, match="servo6_raw is 1100"):
-        commands.set_servo(link, 6, 1900, timeout_s=0.3)
-
-
-def test_set_servo_stale_reading_from_before_send_is_not_proof():
-    link = FakeLink()
-    ServoBench(link, stuck=True)
-    link.deliver(servo_output(servo6_raw=1900))  # fresh (age < 2 s) but from before the send
-    with pytest.raises(StateNotReached):
-        commands.set_servo(link, 6, 1900, timeout_s=0.2)
-
-
-def test_set_servo_rejected():
-    link = FakeLink()
-    ServoBench(link, result=mavlink.MAV_RESULT_FAILED)
-    with pytest.raises(CommandDenied):
-        commands.set_servo(link, 6, 1900)
-
-
-@pytest.mark.parametrize("channel, pwm", [(0, 1500), (17, 1500), (6, 799), (6, 2201)])
-def test_set_servo_validation(channel, pwm):
-    link = FakeLink()
-    with pytest.raises(ValueError):
-        commands.set_servo(link, channel, pwm)
-    assert link.calls == []
+def test_enum_name():
+    assert commands.enum_name("MAV_CMD", mavlink.MAV_CMD_DO_SET_SERVO) == "MAV_CMD_DO_SET_SERVO"
+    assert commands.enum_name("MAV_CMD", 54321) == "MAV_CMD(54321)"
+    assert commands.enum_name("NOT_AN_ENUM", 3) == "NOT_AN_ENUM(3)"
 
 
 def test_current_mode():
@@ -256,5 +210,5 @@ def test_mission_current_seq_needs_fresh_message():
 
 def test_no_mode_or_flight_commands_exposed():
     # The Jetson must never arm, take off or change mode in this design.
-    for name in ("set_mode", "arm", "disarm", "takeoff", "send_position_target"):
+    for name in ("set_mode", "arm", "disarm", "takeoff", "send_position_target", "set_servo"):
         assert not hasattr(commands, name)

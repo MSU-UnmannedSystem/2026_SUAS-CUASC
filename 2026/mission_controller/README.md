@@ -41,9 +41,11 @@ only finds the items it needs and logs the layout it found:
 
 If there's no `GUIDED_ENABLE` (or nothing after it), it logs a warning and only records the
 flight, sending nothing. If there's no release item, a lock hands back past it and nothing is
-released. **Nothing checks the guard `DO_JUMP` or the `DO_GUIDED_LIMITS` values any more:**
-without the guard, an FC fallback (limits timeout, dead Jetson) runs the release. Check the layout
-line in the log (`NAV_GUIDED_ENABLE 5 -> guard DO_JUMP 6 -> release 7 ... -> resume 8`).
+released. Without a working guard, an FC fallback (limits timeout, dead Jetson) runs the
+release, so a missing guard, a guard after the release, a guard that jumps to or before the
+release, or one that repeats 0 times is logged as a **"RELEASE WITHOUT A LOCK"** warning (the run
+still carries on). The `DO_GUIDED_LIMITS` values aren't checked. Check the layout line in the log
+(`NAV_GUIDED_ENABLE 5 -> guard DO_JUMP 6 -> release 7 ... -> resume 8`).
 
 The Jetson checks the real altitude when the handover starts.
 
@@ -67,6 +69,10 @@ close to home but not guaranteed to be the same. Leave margin.
 | `SERVO7_FUNCTION` | 0 | Disabled. Otherwise ArduPilot rejects DO_SET_SERVO and **the release never fires** |
 | `GUID_TIMEOUT` | 3 (default) | How long without a Jetson setpoint before the drone stops and holds |
 | `FS_GCS_ENABLE` | team decision | The Jetson's heartbeat keeps this failsafe from firing even if Mission Planner drops |
+
+`mission_controller/cube_jetson.param` has these values (not `FS_GCS_ENABLE`, which is the
+team's call): in Mission Planner, Config → Full Parameter List → **Load from file**, check the
+list of changes, **Write Params**, then reboot the Cube.
 
 Every run reads all of these from the Cube and logs them. Anything that looks wrong is logged as
 a warning, and the run carries on: none of them stops it.
@@ -134,9 +140,13 @@ python3 mission_controller/run_flight.py --bench --bench-alt 1.5    # on the gro
 python3 mission_controller/run_flight.py --name field-test-1        # flight
 ```
 
-Start it **after** the mission is uploaded: it reads the mission once, at start, to find the
-handover items. Started first, it finds no `GUIDED_ENABLE` and only records the flight. If you
-re-upload the mission, restart it.
+It reads the mission when it starts (for the log and `--check-only`), and **again every time
+the vehicle arms**, so the mission it guides is the one the FC is about to fly, even if you
+uploaded or changed it after starting the program. A disarm on the ground goes back to waiting
+for the next arming (and reads the mission again). **Don't re-upload the mission while armed.**
+
+For flights, start it with `./mission_controller/fly.sh` (same arguments) instead: it runs
+inside tmux, so a dropped SSH connection doesn't stop it. Reattach with `tmux attach -t flight`.
 
 - **`--check-only`:** connects, downloads the mission and logs the handover it found, reads and
   logs the Cube's settings (with warnings), prints `CHECK DONE` and exits. It doesn't open the
@@ -262,14 +272,28 @@ simulated `NAV_GUIDED_ENABLE` vehicle that handles hand-back like ArduPilot:
 - wrong altitude;
 - a target outside the drop-altitude view;
 - pilot takeover;
-- the FC ending the handover (and releasing);
+- the FC ending the handover (without releasing);
 - link loss;
 - bench mode, which sends nothing.
 
 They also run whole sessions through `run_flight.main()`: a check-only run, bench mode, a missing
 camera, a network link and a non-Jetson host (both refused). Each checks the log files it writes.
-They also cover finding the handover in the mission, the Cube settings report, the camera maths
+They also cover finding the handover in the mission (with warnings when the guard DO_JUMP
+wouldn't stop an FC fallback from releasing), the Cube settings report, the camera maths
 and capture start-up, the per-run log files and telemetry recorder, and the Link, command and
 param code. `drone_controller/tests` runs whole SITL sessions through `run_sitl.main()` (lock →
-release, lost lock, ...). Tests never write into `logs/`. `test_camera.py` is skipped where OpenCV
+release, lost lock, pilot takeover, ...) and checks that the SITL missions, `jetson_sitl.parm` and
+`start_sitl.sh` agree with the flight code. Tests never write into `logs/`. `test_camera.py` is skipped where OpenCV
 isn't installed.
+
+## Code documentation
+
+Every class, member and function has Doxygen comments (`"""!` docstrings with `@brief`,
+`@param`, `@return`, `@throws`, and `##` comments on variables). To build browsable HTML, run
+this from the `2026` folder (install it first with `sudo apt install doxygen`):
+
+```bash
+doxygen Doxyfile
+```
+
+Then open `2026/docs/html/index.html`. The `docs/` folder is git-ignored.

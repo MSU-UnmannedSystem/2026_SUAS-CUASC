@@ -1,3 +1,8 @@
+"""!
+@file
+@brief Hardware entry point: setup report, release confirmation, config, structure and whole runs.
+"""
+
 import re
 import time
 from typing import Any, Dict
@@ -12,10 +17,16 @@ from mission_controller.vehicle.dialect import mavlink
 from link_fakes import FakeLink, NavGuidedVehicle
 from test_mission_check import good_mission
 
+## The mission_controller folder.
 PACKAGE = Path(__file__).resolve().parents[1]
 
 
 def load(sim, items):
+    """!
+    @brief Stores a mission in the simulated vehicle.
+    @param sim    The NavGuidedVehicle.
+    @param items  MissionItem list.
+    """
     sim.missions.stored[0] = [(it.frame, it.command, it.param1, it.param2, it.param3, it.param4,
                                int(it.lat_deg * 1e7), int(it.lon_deg * 1e7), it.alt_m, 1)
                               for it in items]
@@ -23,6 +34,9 @@ def load(sim, items):
 
 @pytest.fixture
 def vehicle(background):
+    """!
+    @brief Fixture: a simulated Cube on the ground in STABILIZE, mission on item 1.
+    """
     sim = NavGuidedVehicle(FakeLink(device="/dev/ttyTHS1"), guided_seq=5, start_seq=1)
     sim.mode = "STABILIZE"
     sim.armed = False
@@ -143,11 +157,13 @@ import glob  # noqa: E402
 import os  # noqa: E402
 import threading  # noqa: E402
 
-from mission_controller.vision.detector import Detection  # noqa: E402
+from mission_controller.vision.detector import Detection, TargetDetector  # noqa: E402
 
+## Cube parameters that pass every setup check.
 GOOD_FC_PARAMS = {"SERIAL2_PROTOCOL": 2, "SERIAL2_BAUD": 921, "BRD_SER2_RTSCTS": 0,
                   "SERIAL2_OPTIONS": 0, "SYSID_MYGCS": 255, "GUID_TIMEOUT": 3,
                   "FS_GCS_ENABLE": 0, "FS_GCS_TIMEOUT": 5}
+## Flight settings compressed in time.
 FAST: Dict[str, Any] = dict(
     max_horizontal_speed_m_s=2.0, horizontal_gain_per_s=1.0, center_hold_s=0.2,
     lost_lock_timeout_s=0.6, command_rate_hz=50.0)
@@ -162,6 +178,12 @@ def hardware(vehicle, monkeypatch, **param_overrides):
 
 
 def run_files(log_dir, name):
+    """!
+    @brief Finds a run's files by name and reads its log.
+    @param log_dir  The log folder.
+    @param name     The run label.
+    @return `(stem, log text)`.
+    """
     logs = glob.glob(os.path.join(str(log_dir), "*_%s.log" % name))
     assert len(logs) == 1, logs
     stem = logs[0][:-4]
@@ -170,6 +192,11 @@ def run_files(log_dir, name):
 
 
 def csv_rows(path):
+    """!
+    @brief Reads a CSV file.
+    @param path  The file.
+    @return One dict per row.
+    """
     with open(path) as f:
         return list(csv.DictReader(f))
 
@@ -238,14 +265,15 @@ def test_no_handover_records_only(vehicle, monkeypatch, tmp_path):
     assert not any(c.method == "set_position_target_local_ned_send" for c in vehicle.link.calls)
 
 
-def test_refuses_a_network_link(vehicle, monkeypatch, tmp_path):
-    """Hardware only: SITL goes through drone_controller."""
-    hardware(vehicle, monkeypatch)
-    vehicle.link.device = "tcp:127.0.0.1:5763"
-    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 1
+def test_refuses_a_network_link_before_connecting(monkeypatch, tmp_path):
+    """Hardware only: SITL goes through drone_controller, and nothing is opened."""
+    connects = []
+    monkeypatch.setattr(run_flight.Link, "connect", staticmethod(lambda config: connects.append(1)))
+    assert run_flight.main(["--check-only", "--device", "tcp:127.0.0.1:5763",
+                            "--log-dir", str(tmp_path)]) == 1
     _, text = run_files(tmp_path, "check")
     assert "mission_controller is for the Cube over a serial port" in text
-    assert vehicle.link.calls == []
+    assert connects == []
 
 
 def test_refuses_to_run_off_the_jetson(monkeypatch, tmp_path, capsys):
@@ -258,19 +286,36 @@ def test_refuses_to_run_off_the_jetson(monkeypatch, tmp_path, capsys):
     assert connects == [] and not log_dir.exists()   # no connection, no log files
 
 
-class FakeCamera:
-    """Stands in for VisionPipeline: a target 0.3 m ahead at 7.62 m."""
+class FakeCamera(TargetDetector):
+    """!
+    @brief Stands in for VisionPipeline: a target 0.3 m ahead at 7.62 m.
+    """
 
     def __init__(self, size=(1920, 1080), stop_after=None, **_kwargs):
+        """!
+        @param size        Frame size, or None for a camera that gives no frame.
+        @param stop_after  Raise KeyboardInterrupt (Ctrl-C) after this many detect() calls.
+        """
+        ## Frame size, or None.
         self.size = size
+        ## detect() calls before a simulated Ctrl-C, or None.
         self.stop_after = stop_after
+        ## Number of detect() calls.
         self.calls = 0
+        ## True once close() has been called.
         self.closed = False
 
     def wait_for_frame(self, timeout_s):
+        """!
+        @brief The frame size (or None), immediately.
+        """
         return self.size
 
     def detect(self):
+        """!
+        @brief A target slightly ahead of the image centre.
+        @return The detection.
+        """
         self.calls += 1
         if self.stop_after is not None and self.calls > self.stop_after:
             raise KeyboardInterrupt  # the operator's Ctrl-C
@@ -278,10 +323,18 @@ class FakeCamera:
         return Detection(w / 2.0, h / 2.0 - 25, w, h, time.monotonic())
 
     def close(self):
+        """!
+        @brief Records that it was closed.
+        """
         self.closed = True
 
 
 def fake_camera(monkeypatch, camera):
+    """!
+    @brief Makes open_camera() use `camera` instead of a real VisionPipeline.
+    @param monkeypatch  pytest's monkeypatch.
+    @param camera       The fake.
+    """
     from mission_controller.vision import camera as camera_module
     monkeypatch.setattr(camera_module, "VisionPipeline", lambda **kw: camera)
 
@@ -328,3 +381,245 @@ def test_wrong_camera_size_warns(caplog):
 def test_bench_argument_validation(argv):
     with pytest.raises(SystemExit):
         run_flight.main(argv)
+
+
+# --- more run_flight checks ---------------------------------------------------------
+
+from mission_controller.vision import camera as camera_module  # noqa: E402
+
+
+def test_log_files_line_lists_the_runs_files(vehicle, monkeypatch, tmp_path):
+    """The last line says where the logs went (they're on the Jetson, not the laptop)."""
+    hardware(vehicle, monkeypatch)
+    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 0
+    stem, text = run_files(tmp_path, "check")
+    assert "Log files: %s.log, %s_telemetry.csv" % (stem, stem) in text
+
+
+def test_check_only_never_opens_the_camera(vehicle, monkeypatch, tmp_path):
+    hardware(vehicle, monkeypatch)
+    opened = []
+    monkeypatch.setattr(camera_module, "VisionPipeline",
+                        lambda **kw: opened.append(kw) or FakeCamera())
+    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 0
+    assert opened == []
+
+
+def test_main_passes_device_baud_and_camera(vehicle, monkeypatch, tmp_path):
+    hardware(vehicle, monkeypatch)
+    configs = []
+    monkeypatch.setattr(run_flight.Link, "connect",
+                        staticmethod(lambda config: configs.append(config) or vehicle.link))
+    assert run_flight.main(["--check-only", "--device", "/dev/ttyACM0", "--baud", "115200",
+                            "--log-dir", str(tmp_path)]) == 0
+    assert (configs[0].device, configs[0].baud) == ("/dev/ttyACM0", 115200)
+    _, text = run_files(tmp_path, "check")
+    assert "SERIAL2_BAUD = 921 should be 115" in text     # Jetson and Cube bauds disagree
+
+
+def test_connection_failure_is_reported(monkeypatch, tmp_path):
+    def fail(config):
+        raise run_flight.LinkTimeoutError("No autopilot heartbeat on /dev/ttyTHS1")
+    monkeypatch.setattr(run_flight.Link, "connect", staticmethod(fail))
+    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 1
+    _, text = run_files(tmp_path, "check")
+    assert "Could not connect to the Cube on /dev/ttyTHS1" in text
+
+
+def test_unexpected_error_stops_only_the_jetson(vehicle, monkeypatch, tmp_path):
+    hardware(vehicle, monkeypatch)
+    closes = []
+    vehicle.link.close = lambda: closes.append(1)
+
+    def boom(link, config):
+        raise ValueError("boom")
+    monkeypatch.setattr(run_flight, "load_handover", boom)
+    assert run_flight.main(["--check-only", "--log-dir", str(tmp_path)]) == 1
+    _, text = run_files(tmp_path, "check")
+    assert "Unexpected error" in text and "the FC keeps flying its mission" in text
+    assert closes == [1]                                   # the link is still closed cleanly
+
+
+def test_ctrl_c_during_a_flight_returns_130(vehicle, monkeypatch, tmp_path):
+    hardware(vehicle, monkeypatch)
+    monkeypatch.setattr(run_flight, "HandoverConfig",
+                        lambda **kw: HandoverConfig(**dict(FAST, **kw)))
+    camera = FakeCamera(stop_after=3)
+    fake_camera(monkeypatch, camera)
+
+    def pilot():
+        time.sleep(0.3)
+        vehicle.armed, vehicle.mode, vehicle.seq = True, "AUTO", 5
+
+    threading.Thread(target=pilot, daemon=True).start()
+    assert run_flight.main(["--log-dir", str(tmp_path)]) == 130
+    _, text = run_files(tmp_path, "flight")
+    assert "Interrupted; the FC keeps flying its mission" in text
+    assert camera.closed
+
+
+def test_open_camera_uses_the_configured_settings(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(camera_module, "VisionPipeline",
+                        lambda **kw: captured.update(kw) or FakeCamera())
+    run_flight.open_camera(HandoverConfig(camera_index="/dev/video2"))
+    assert captured == dict(camera_index="/dev/video2", target_type="red_bullseye",
+                            width=1920, height=1080, fourcc="MJPG")
+
+
+@pytest.mark.parametrize("value, expected", [("0", 0), ("2", 2), ("/dev/video1", "/dev/video1")])
+def test_camera_argument(value, expected):
+    assert run_flight._camera_arg(value) == expected
+
+
+def test_wait_for_disarm_tells_a_ground_disarm_from_a_flight(vehicle):
+    vehicle.alt_m = 0.0
+    vehicle.armed = True                         # armed on the ground...
+    time.sleep(0.1)                              # (published by the next tick)
+    later_disarm = threading.Timer(0.5, lambda: setattr(vehicle, "armed", False))
+    later_disarm.start()
+    assert run_flight.wait_for_disarm(vehicle.link) is False    # ...and disarmed there
+
+    def flight():
+        time.sleep(0.3)
+        vehicle.armed, vehicle.alt_m = True, 10.0
+        time.sleep(1.0)
+        vehicle.alt_m, vehicle.armed = 0.0, False
+
+    vehicle.armed = True
+    time.sleep(0.1)
+    threading.Thread(target=flight, daemon=True).start()
+    assert run_flight.wait_for_disarm(vehicle.link) is True
+
+
+def test_wait_for_arm_returns_once_armed(vehicle):
+    threading.Timer(0.4, lambda: setattr(vehicle, "armed", True)).start()
+    start = time.monotonic()
+    run_flight.wait_for_arm(vehicle.link)
+    assert 0.3 < time.monotonic() - start < 2.0
+    assert vehicle.link.calls == []              # sends nothing while waiting
+
+
+def log_text(log_dir):
+    """!
+    @brief The text of the (single) run log in a folder so far, or "" before it exists.
+    @param log_dir  The log folder.
+    @return The log text.
+    """
+    logs = glob.glob(os.path.join(str(log_dir), "*.log"))
+    return open(logs[0]).read() if logs else ""
+
+
+def test_mission_uploaded_after_start_is_used(vehicle, monkeypatch, tmp_path):
+    """Started before the mission was uploaded: it re-reads the mission when the vehicle arms."""
+    hardware(vehicle, monkeypatch)
+    monkeypatch.setattr(run_flight, "HandoverConfig",
+                        lambda **kw: HandoverConfig(**dict(FAST, **kw)))
+    load(vehicle, [it for it in good_mission() if it.command != mavlink.MAV_CMD_NAV_GUIDED_ENABLE])
+    fake_camera(monkeypatch, FakeCamera())
+
+    def pilot():
+        while "Waiting for the vehicle to arm" not in log_text(tmp_path):
+            time.sleep(0.05)                       # the Jetson is READY
+        load(vehicle, good_mission())              # re-uploaded in Mission Planner
+        vehicle.armed, vehicle.mode, vehicle.alt_m, vehicle.seq = True, "AUTO", 7.62, 5
+        while vehicle.seq != 8:                    # until the Jetson hands back
+            time.sleep(0.05)
+        time.sleep(1.0)
+        vehicle.armed = False
+
+    threading.Thread(target=pilot, daemon=True).start()
+    assert run_flight.main(["--log-dir", str(tmp_path)]) == 0
+    _, text = run_files(tmp_path, "flight")
+    assert "No NAV_GUIDED_ENABLE" in text                       # at start...
+    assert "Re-reading the mission the FC is about to fly" in text
+    assert "RUN SUMMARY: handover locked, release confirmed" in text   # ...found at arming
+
+
+def test_ground_disarm_rereads_the_mission_at_the_next_arming(vehicle, monkeypatch, tmp_path):
+    """Arm, disarm on the ground, fix the mission, arm again: the fixed mission is flown."""
+    hardware(vehicle, monkeypatch)
+    monkeypatch.setattr(run_flight, "HandoverConfig",
+                        lambda **kw: HandoverConfig(**dict(FAST, **kw)))
+    no_release = [it for it in good_mission() if it.command != mavlink.MAV_CMD_DO_SET_SERVO]
+    load(vehicle, no_release)
+    fake_camera(monkeypatch, FakeCamera())
+    vehicle.alt_m = 0.0                            # on the ground
+
+    def pilot():
+        while "Waiting for the vehicle to arm" not in log_text(tmp_path):
+            time.sleep(0.05)                       # the Jetson is READY
+        vehicle.armed = True                       # first arming: mission without a release
+        time.sleep(0.6)
+        vehicle.armed = False                      # DISARM_DELAY on the ground
+        load(vehicle, good_mission())              # fixed and re-uploaded
+        time.sleep(0.6)
+        vehicle.armed, vehicle.mode, vehicle.alt_m, vehicle.seq = True, "AUTO", 7.62, 5
+        while vehicle.seq != 8:
+            time.sleep(0.05)
+        time.sleep(1.0)
+        vehicle.armed = False
+
+    threading.Thread(target=pilot, daemon=True).start()
+    assert run_flight.main(["--log-dir", str(tmp_path)]) == 0
+    _, text = run_files(tmp_path, "flight")
+    assert text.count("Re-reading the mission the FC is about to fly") == 2
+    assert "disarmed on the ground before the handover" in text
+    assert "RUN SUMMARY: handover locked, release confirmed" in text
+
+
+@pytest.mark.parametrize("outcome, released, expected", [
+    ("locked", True, "handover locked, release confirmed"),
+    ("locked", False, "handover locked, release not confirmed"),
+    ("locked", None, "handover locked, release not attempted"),
+    ("gave_up", None, "handover gave_up, release not attempted"),
+    (None, None, "handover never started, release not attempted"),
+])
+def test_run_summary(outcome, released, expected):
+    assert run_flight._summary(outcome, released, 12) == (
+        "RUN SUMMARY: %s, 12 handover ticks recorded" % expected)
+
+
+@pytest.mark.parametrize("device, sitl, refused", [
+    ("/dev/ttyTHS1", False, False), ("tcp:127.0.0.1:5763", False, True),
+    ("tcp:127.0.0.1:5763", True, False), ("/dev/ttyACM0", True, True),
+    ("udpin:0.0.0.0:14550", True, False)])
+def test_wrong_device(device, sitl, refused):
+    assert (run_flight._wrong_device(device, sitl) is not None) == refused
+
+
+def test_target_detector_interface():
+    """What a YOLO detector has to implement."""
+    detector = TargetDetector()
+    with pytest.raises(NotImplementedError):
+        detector.detect()
+    with pytest.raises(NotImplementedError):
+        detector.wait_for_frame(0.1)
+    detector.close()
+
+
+# --- files for the real Cube and Jetson ------------------------------------------------
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+
+def test_cube_param_file_passes_the_setup_check(vehicle):
+    """Loading cube_jetson.param in Mission Planner gives a Cube --check-only is happy with."""
+    values = {}
+    for line in (PACKAGE / "cube_jetson.param").read_text().split("\n"):
+        line = line.split("#")[0].strip()
+        if line:
+            name, value = line.split(",")
+            values[name] = float(value)
+    assert {"SERIAL2_BAUD", "BRD_SER2_RTSCTS", "SERVO7_FUNCTION", "SYSID_MYGCS"} <= set(values)
+    vehicle.params = values
+    assert run_flight.log_fc_setup(vehicle.link, HandoverConfig()) == []
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_fly_script_is_valid_bash_and_executable():
+    script = PACKAGE / "fly.sh"
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    assert os.access(str(script), os.X_OK)
+    assert "mission_controller/run_flight.py" in script.read_text()

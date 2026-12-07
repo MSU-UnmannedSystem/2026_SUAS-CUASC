@@ -65,9 +65,9 @@ Laptop on the `UAS-Jetson` Wi-Fi. Use `tmux` on the Jetson so a dropped SSH does
    ```bash
    python3 drone_controller/run_sitl.py --name sitl-lock
    ```
-   Wait for `READY` and "Waiting for AUTO to reach NAV_GUIDED_ENABLE". Start it **after** the
-   mission is written: it reads the mission once, at start, to find the handover items. If you
-   re-upload the mission, restart it.
+   Wait for `READY` and "Waiting for the vehicle to arm". It reads the mission again every
+   time the vehicle arms, so you can write or change the mission before or after starting it
+   (but not while armed).
 5. **Fly it from Mission Planner:** mode GUIDED → Arm → right-click the map → Takeoff (15 m) → at
    ~15 m, mode AUTO. The FC flies to the target and descends to 7.62 m; the Jetson centres, hands
    back, the FC releases (servo 7 → 1900) and finishes the mission.
@@ -116,6 +116,17 @@ They must match the mission: plan missions from the SITL home, with the target w
 
 `handover_fallback_test.waypoints` is the same mission with a **15 s** limits timeout, for the
 "Jetson killed" case.
+
+`comp_handover.waypoints` is the competition mission (`newcomp.waypoints`) with the handover
+block in place of its land-and-takeoff at the target (35.049578, -118.151348):
+1. Takeoff to 15 m, then the target point at 15 m and at 7.62 m.
+2. `DO_GUIDED_LIMITS` (60 s, 5-12 m, 10 m), `GUIDED_ENABLE`, `DO_JUMP` to item 8 (repeat −1),
+   `DO_SET_SERVO` 7 1900.
+3. Item 8 climbs back to 15 m over the target, then items 9-15 fly `newcomp`'s course unchanged.
+   Like `newcomp`, it has no RTL or LAND at the end: the copter holds at the last waypoint.
+
+It is planned from the competition field, not the SITL home, so it is for the real drone only.
+`tests/test_sitl_setup.py` checks its handover layout and that it matches `newcomp`.
 
 `sitl/jetson_sitl.parm` sets SITL up like the Cube (`SERIAL2_BAUD` 921, `SERVO7_FUNCTION` 0, ...),
 so the parameter checks in the run log read the same as on the real drone.

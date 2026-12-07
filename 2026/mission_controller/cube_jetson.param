@@ -1,0 +1,12 @@
+# Cube Orange Plus (ArduCopter 4.6.3) settings for the Jetson on TELEM2 (SERIAL2).
+# Mission Planner: Config -> Full Parameter List -> Load from file -> this file ->
+# check the changes it lists -> Write Params. Reboot the Cube after changing SERIAL2_*.
+# Only these parameters change; everything else stays as it is.
+# run_flight.py --check-only reads them back and warns about any that differ.
+SERIAL2_PROTOCOL,2
+SERIAL2_BAUD,921
+BRD_SER2_RTSCTS,0
+SERIAL2_OPTIONS,0
+SYSID_MYGCS,255
+SERVO7_FUNCTION,0
+GUID_TIMEOUT,3

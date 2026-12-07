@@ -1,0 +1,23 @@
+# Doxygen settings for the Jetson flight code. From the 2026 folder:
+#   doxygen Doxyfile        (HTML in docs/html/index.html; install with: sudo apt install doxygen)
+PROJECT_NAME           = "2026 SUAS Jetson flight code"
+PROJECT_BRIEF          = "mission_controller (Cube) and drone_controller (SITL)"
+OUTPUT_DIRECTORY       = docs
+INPUT                  = mission_controller drone_controller
+FILE_PATTERNS          = *.py
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */__pycache__/* */logs/*
+OPTIMIZE_OUTPUT_JAVA   = YES
+PYTHON_DOCSTRING       = NO
+MARKDOWN_SUPPORT       = YES
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+HIDE_SCOPE_NAMES       = NO
+SORT_MEMBER_DOCS       = NO
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
+HAVE_DOT               = NO
+CLASS_GRAPH            = YES

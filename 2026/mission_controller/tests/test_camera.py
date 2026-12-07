@@ -5,7 +5,9 @@ import time
 
 import pytest
 
+## OpenCV (the tests are skipped without it).
 cv2 = pytest.importorskip("cv2")
+## NumPy.
 np = pytest.importorskip("numpy")
 
 from mission_controller.vision.camera import VisionPipeline  # noqa: E402
@@ -59,3 +61,61 @@ def test_missing_camera_gives_no_frame_and_closes_cleanly():
     finally:
         vp.close()
     vp.close()  # idempotent
+
+
+def test_close_never_hangs_on_a_blocked_camera(monkeypatch):
+    """An unplugged USB camera can block cap.read(); close() must still return."""
+    from mission_controller.vision import camera as camera_module
+    monkeypatch.setattr(camera_module, "_CLOSE_TIMEOUT_S", 0.2)
+    unblock = threading.Event()
+
+    class StuckCap:
+        """!
+        @brief A capture device whose release is recorded.
+        """
+        ## True once release() was called.
+        released = False
+
+        def release(self):
+            """!
+            @brief Records the release.
+            """
+            self.released = True
+
+    vp = pipeline_with_frame(None)
+    cap = StuckCap()
+    monkeypatch.setattr(vp, "cap", cap, raising=False)
+    vp.running = True
+    vp.thread = threading.Thread(target=unblock.wait, daemon=True)   # a read that never returns
+    vp.thread.start()
+    start = time.monotonic()
+    vp.close()
+    assert time.monotonic() - start < 1.0
+    assert cap.released and not vp.running
+    unblock.set()
+
+
+def test_detects_black_white_square():
+    frame = np.full((480, 640, 3), 0, np.uint8)
+    cv2.rectangle(frame, (200, 150), (320, 270), (255, 255, 255), -1)
+    vp = pipeline_with_frame(frame)
+    vp.target_type = "bw_square"
+    det = vp.detect()
+    assert det is not None and abs(det.x_px - 260) < 5 and abs(det.y_px - 210) < 5
+
+
+def test_unknown_target_type_detects_nothing():
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    cv2.circle(frame, (900, 500), 80, (0, 0, 255), -1)
+    vp = pipeline_with_frame(frame)
+    vp.target_type = "yolo"
+    assert vp.detect() is None
+
+
+def test_detection_carries_the_capture_time():
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    cv2.circle(frame, (900, 500), 80, (0, 0, 255), -1)
+    vp = pipeline_with_frame(frame)
+    vp.frame_time = 123.0
+    det = vp.detect()
+    assert det is not None and det.captured_at == 123.0     # so guidance can tell it's stale

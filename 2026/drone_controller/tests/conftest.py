@@ -1,3 +1,8 @@
+"""!
+@file
+@brief pytest setup for the drone_controller tests: import paths and shared fixtures.
+"""
+
 import sys
 from pathlib import Path
 
@@ -6,6 +11,7 @@ import pytest
 # Imports use the package paths drone_controller... and mission_controller...,
 # so the "2026" folder must be on sys.path. The SITL tests reuse
 # mission_controller's test helpers (link_fakes.py and friends).
+## The 2026 folder.
 CODE_ROOT = Path(__file__).resolve().parents[2]
 for path in (CODE_ROOT, CODE_ROOT / "mission_controller" / "tests"):
     if str(path) not in sys.path:
