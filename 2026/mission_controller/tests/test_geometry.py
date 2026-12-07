@@ -1,3 +1,8 @@
+"""!
+@file
+@brief Pixel -> ground offset projection and the clamped centring velocity.
+"""
+
 import math
 
 import pytest
@@ -10,10 +15,18 @@ HFOV, VFOV = 65.0, 39.4
 
 
 def raw_offset(x, y, alt=10.0, roll=0.0, pitch=0.0):
+    """!
+    @brief pixel_to_ground_offset() on a 640x480, 60 x 45 deg camera.
+    @return The offset, or None.
+    """
     return pixel_to_ground_offset(x, y, W, H, alt, roll, pitch, HFOV, VFOV)
 
 
 def offset(x, y, alt=10.0, roll=0.0, pitch=0.0):
+    """!
+    @brief raw_offset(), which must succeed.
+    @return `(forward_m, right_m)`.
+    """
     result = raw_offset(x, y, alt, roll, pitch)
     assert result is not None
     return result

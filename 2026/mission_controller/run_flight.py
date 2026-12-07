@@ -1,28 +1,34 @@
-"""Jetson entry point for a real flight on the Cube (hardware only).
+"""!
+@file
+@brief Jetson entry point for a real flight on the Cube (hardware only).
 
 The pilot / Mission Planner uploads the mission, arms, takes off and starts
 AUTO; the FC flies to the target and down to the drop altitude. This script
-connects to the Cube, finds the handover in the loaded mission, logs the Cube
-settings and checks the camera, then sends nothing until AUTO reaches the
+connects to the Cube, logs the Cube settings and checks the camera, then waits
+for the vehicle to arm. At every arming it re-reads the mission the FC is
+about to fly (so a mission uploaded after start, or re-uploaded after a ground
+disarm, is the one used; don't re-upload while armed) and finds the handover
+in it. It then sends nothing until AUTO reaches the
 NAV_GUIDED_ENABLE item. Mission Planner does the pre-flight checks: the Cube
 settings and the mission layout are only logged and warned about here. It
 then centres over the target (see guidance/handover.py) and hands back; the
 FC fires the release (the mission's DO_SET_SERVO) and flies the rest. It stays
 connected, recording, until the vehicle disarms.
 
-Every run writes its own files to ``mission_controller/logs/`` (see
-flight_log.py), named ``<date>_<time>_<name>``::
+Every run writes its own files to `mission_controller/logs/` (see
+flight_log.py), named `<date>_<time>_<name>`:
+@verbatim
+python3 mission_controller/run_flight.py                    # flight
+python3 mission_controller/run_flight.py --name field-test-1
+python3 mission_controller/run_flight.py --check-only       # log the Cube setup, then exit
+python3 mission_controller/run_flight.py --bench --bench-alt 1.5   # camera + data flow on the ground
+@endverbatim
 
-    python3 mission_controller/run_flight.py                    # flight
-    python3 mission_controller/run_flight.py --name field-test-1
-    python3 mission_controller/run_flight.py --check-only       # log the Cube setup, then exit
-    python3 mission_controller/run_flight.py --bench --bench-alt 1.5   # camera + data flow on the ground
-
-``--bench`` runs guidance against the real Cube and camera on the ground, using
-``--bench-alt`` as the height, and sends nothing (no setpoints, no hand-back).
+`--bench` runs guidance against the real Cube and camera on the ground, using
+`--bench-alt` as the height, and sends nothing (no setpoints, no hand-back).
 
 It runs only on the Jetson, and only over a serial port. For ArduPilot SITL use
-``drone_controller/run_sitl.py``, which runs this same code against SITL.
+`drone_controller/run_sitl.py`, which runs this same code against SITL.
 """
 
 import argparse
@@ -31,9 +37,7 @@ import os
 import platform
 import sys
 import time
-from typing import Any, Callable, List, Optional
-
-from pymavlink.dialects.v20.ardupilotmega import MAV_MODE_FLAG_SAFETY_ARMED
+from typing import Callable, Dict, List, Optional, Union
 
 # Run as a plain script: put the "2026" folder on sys.path for the package imports.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -44,20 +48,32 @@ from mission_controller.guidance.handover import (  # noqa: E402
     FLOWN_ALT_M, LINK_LOST, LOCKED, TRACE_FIELDS, HandoverController)
 from mission_controller.vehicle import commands, params  # noqa: E402
 from mission_controller.vehicle.link import (  # noqa: E402
-    Link, LinkConfig, LinkStreamError, LinkTimeoutError)
+    Link, LinkConfig, LinkStreamError, LinkTimeoutError, is_network_device)
 from mission_controller.vehicle.mission import (  # noqa: E402
     HandoverPlan, MissionError, download_items, find_handover)
 from mission_controller.vision.detector import TargetDetector  # noqa: E402
 
+## Logger for this entry point.
 logger = logging.getLogger("run_flight")
 
-# Builds the run's target detector once the FC is connected; raises RuntimeError
-# if the camera fails its check.
+## Builds the run's target detector once the FC is connected; raises
+## RuntimeError if the camera fails its check.
 DetectorFactory = Callable[[Link, HandoverConfig], TargetDetector]
+
+## A per-tick handover trace callback (a CsvLog's write).
+TraceFn = Callable[[Dict[str, object]], None]
+
+## SERVOn_FUNCTION values for which ArduPilot honours MAV_CMD_DO_SET_SERVO
+## (AP_ServoRelayEvents::do_set_servo): disabled, RCPassThru, sprayer pump and
+## spinner, gripper, RCIN1-16 and RCIN1-16 mapped.
+DO_SET_SERVO_FUNCTIONS = {0, 1, 22, 23, 28} | set(range(51, 67)) | set(range(140, 156))
 
 
 def on_jetson() -> bool:
-    """True on an NVIDIA Jetson (L4T writes /etc/nv_tegra_release)."""
+    """!
+    @brief Whether this is an NVIDIA Jetson.
+    @return True if L4T's /etc/nv_tegra_release exists or the device-tree model says Jetson.
+    """
     if os.path.exists("/etc/nv_tegra_release"):
         return True
     try:
@@ -66,18 +82,14 @@ def on_jetson() -> bool:
     except OSError:
         return False
 
-# SERVOn_FUNCTION values for which ArduPilot honours MAV_CMD_DO_SET_SERVO
-# (AP_ServoRelayEvents::do_set_servo): disabled, RCPassThru, sprayer pump and
-# spinner, gripper, RCIN1-16 and RCIN1-16 mapped.
-DO_SET_SERVO_FUNCTIONS = {0, 1, 22, 23, 28} | set(range(51, 67)) | set(range(140, 156))
-
 
 def load_handover(link: Link, config: HandoverConfig) -> Optional[HandoverPlan]:
-    """Downloads the mission, logs it, and finds the handover items. Never fails the run.
-
-    Returns:
-        The handover plan, or None if the mission couldn't be read or has no
-        handover (the Jetson then only records this flight).
+    """!
+    @brief Downloads the mission, logs it, and finds the handover items. Never fails the run.
+    @param link    Connected link.
+    @param config  Release servo channel and PWM.
+    @return The handover plan, or None if the mission couldn't be read or has no
+            handover (the Jetson then only records this flight).
     """
     try:
         items = download_items(link)
@@ -88,19 +100,21 @@ def load_handover(link: Link, config: HandoverConfig) -> Optional[HandoverPlan]:
     logger.info("Mission loaded on the Cube: %d items", len(items))
     for seq, item in enumerate(items):
         logger.debug("  item %d: %s p1=%g p2=%g p3=%g p4=%g lat=%.7f lon=%.7f alt=%.2f", seq,
-                     commands._enum_name("MAV_CMD", item.command), item.param1, item.param2,
+                     commands.enum_name("MAV_CMD", item.command), item.param1, item.param2,
                      item.param3, item.param4, item.lat_deg, item.lon_deg, item.alt_m)
-    return find_handover(items, config.servo_channel)
+    return find_handover(items, config.servo_channel, config.servo_release_pwm_us)
 
 
 def log_fc_setup(link: Link, config: HandoverConfig) -> List[str]:
-    """Reads and logs the Cube settings this setup depends on; warns about suspicious ones.
+    """!
+    @brief Reads and logs the Cube settings this setup depends on; warns about suspicious ones.
 
     Read-only, and never fails the run: they're reported for the log and the
     operator, and the run carries on with whatever the Cube has.
 
-    Returns:
-        The warnings logged.
+    @param link    Connected link.
+    @param config  The Jetson's port, baud and release servo.
+    @return The warnings logged.
     """
     port = config.fc_serial_port
     # SERIALn_BAUD is normally in kbaud (921 = 921600); ArduPilot also takes the full rate.
@@ -140,34 +154,32 @@ def log_fc_setup(link: Link, config: HandoverConfig) -> List[str]:
     return warnings
 
 
-def is_armed(heartbeat: Any) -> bool:
-    """True if a HEARTBEAT says the vehicle is armed (False if there's no heartbeat)."""
-    return heartbeat is not None and bool(heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
-
-
 def servo_output_us(link: Link, channel: int) -> Optional[int]:
-    """Current PWM of a servo output from a fresh SERVO_OUTPUT_RAW, or None."""
+    """!
+    @brief Current PWM of a servo output, from a fresh SERVO_OUTPUT_RAW.
+    @param link     Connected link.
+    @param channel  Servo output, 1-16.
+    @return The PWM in microseconds, or None if SERVO_OUTPUT_RAW is stale or lacks it.
+    """
     msg = link.latest_fresh("SERVO_OUTPUT_RAW", 1.0)
     return None if msg is None else getattr(msg, "servo%d_raw" % channel, None)
 
 
 def confirm_fc_release(link: Link, channel: int, pwm_us: int, before_us: Optional[int],
                        timeout_s: float = 5.0) -> bool:
-    """Watches SERVO_OUTPUT_RAW for the FC's DO_SET_SERVO release; logs the result.
+    """!
+    @brief Watches SERVO_OUTPUT_RAW for the FC's DO_SET_SERVO release; logs the result.
 
     The FC fires the release, so this is only a report: nothing is sent. A
-    release only counts if the output *changes* to ``pwm_us``: if it was
+    release only counts if the output *changes* to `pwm_us`: if it was
     already there before the handover, the release can't be confirmed.
 
-    Args:
-        link: Connected link.
-        channel: Release servo output.
-        pwm_us: Release PWM, in microseconds.
-        before_us: The output's PWM when the handover started (None = unknown).
-        timeout_s: How long to watch, in seconds.
-
-    Returns:
-        True if servo ``channel`` changed to ``pwm_us`` within ``timeout_s`` seconds.
+    @param link       Connected link.
+    @param channel    Release servo output.
+    @param pwm_us     Release PWM (the mission's DO_SET_SERVO value), microseconds.
+    @param before_us  The output's PWM when the handover started (None = unknown).
+    @param timeout_s  How long to watch, seconds.
+    @return True if servo `channel` changed to `pwm_us` within `timeout_s` seconds.
     """
     field = "servo%d_raw" % channel
     if before_us is None or before_us == pwm_us:
@@ -186,37 +198,67 @@ def confirm_fc_release(link: Link, channel: int, pwm_us: int, before_us: Optiona
     return False
 
 
-def wait_until_disarmed(link: Link, flown: bool = True) -> None:
-    """Stays connected (heartbeats keep running) and reports progress until the vehicle disarms.
+## Polling period of wait_for_arm() and wait_for_disarm(), seconds.
+_STATE_POLL_S = 0.2
+## Progress is logged this often while waiting, seconds.
+_PROGRESS_LOG_S = 5.0
 
-    Args:
-        link: Connected link.
-        flown: The vehicle has already flown. If False, a disarm only counts once
-            it has been armed above FLOWN_ALT_M, so a disarm on the ground before
-            takeoff keeps it waiting.
+
+def _log_progress(link: Link, last_report: float) -> float:
+    """!
+    @brief Logs the mode and mission item at most every _PROGRESS_LOG_S.
+    @param link         Connected link.
+    @param last_report  `time.monotonic()` of the previous report.
+    @return The time of the latest report.
     """
-    last_report = 0.0
+    if time.monotonic() - last_report < _PROGRESS_LOG_S:
+        return last_report
+    logger.info("Mode %s, mission item %s, %s", commands.current_mode(link),
+                commands.mission_current_seq(link),
+                "armed" if commands.is_armed(link) else "disarmed")
+    return time.monotonic()
+
+
+def wait_for_arm(link: Link) -> None:
+    """!
+    @brief Waits (sending nothing; heartbeats keep running) until the vehicle is armed.
+    @param link  Connected link.
+    """
+    logger.info("Waiting for the vehicle to arm")
+    last_report = time.monotonic()
+    while not commands.is_armed(link):
+        last_report = _log_progress(link, last_report)
+        time.sleep(_STATE_POLL_S)
+    logger.info("Vehicle armed")
+
+
+def wait_for_disarm(link: Link) -> bool:
+    """!
+    @brief Stays connected and reports progress until the vehicle disarms.
+    @param link  Connected link.
+    @return True if it flew (was armed above FLOWN_ALT_M) before disarming, False for a
+            disarm on the ground (e.g. ArduPilot's DISARM_DELAY before takeoff).
+    """
+    flew = False
+    last_report = time.monotonic()
     while True:
-        hb = link.latest("HEARTBEAT")
-        armed = is_armed(hb)
+        armed = commands.is_armed(link)
         pos = link.latest("GLOBAL_POSITION_INT")
         if armed and pos is not None and pos.relative_alt / 1000.0 > FLOWN_ALT_M:
-            flown = True
-        if flown and hb is not None and not armed:
-            logger.info("Vehicle disarmed; flight over")
-            return
-        if time.monotonic() - last_report > 5.0:
-            logger.info("Mode %s, mission item %s", commands.current_mode(link),
-                        commands.mission_current_seq(link))
-            last_report = time.monotonic()
-        time.sleep(0.5)
+            flew = True
+        if armed is False:
+            logger.info("Vehicle disarmed%s", "; flight over" if flew else " on the ground")
+            return flew
+        last_report = _log_progress(link, last_report)
+        time.sleep(_STATE_POLL_S)
 
 
-def check_camera(detector, config: HandoverConfig) -> None:
-    """Fails unless the camera delivers a frame; warns if its size doesn't match the FOV.
-
-    Raises:
-        RuntimeError: No frame within ``config.camera_startup_timeout_s``.
+def check_camera(detector: TargetDetector, config: HandoverConfig) -> None:
+    """!
+    @brief Fails unless the camera delivers a frame; warns if its size doesn't match the FOV.
+    @param detector  The opened camera.
+    @param config    Requested size, FOV and startup timeout.
+    @throws RuntimeError  No frame within `config.camera_startup_timeout_s`.
     """
     size = detector.wait_for_frame(config.camera_startup_timeout_s)
     if size is None:
@@ -236,10 +278,11 @@ def check_camera(detector, config: HandoverConfig) -> None:
 
 
 def open_camera(config: HandoverConfig) -> TargetDetector:
-    """Opens the camera and checks it delivers frames; closes it again if it doesn't.
-
-    Raises:
-        RuntimeError: No frame within ``config.camera_startup_timeout_s``.
+    """!
+    @brief Opens the camera and checks it delivers frames; closes it again if it doesn't.
+    @param config  Camera index, size, pixel format, target type and startup timeout.
+    @return The open, checked camera.
+    @throws RuntimeError  No frame within `config.camera_startup_timeout_s`.
     """
     # Imported here so --check-only works without OpenCV.
     from mission_controller.vision.camera import VisionPipeline
@@ -255,13 +298,30 @@ def open_camera(config: HandoverConfig) -> TargetDetector:
 
 
 def camera_detector(link: Link, config: HandoverConfig) -> TargetDetector:
-    """Hardware: the real camera finds the target."""
+    """!
+    @brief DetectorFactory for hardware: the real camera finds the target.
+    @param link    Connected link (unused: the camera needs no telemetry).
+    @param config  Camera settings.
+    @return The open, checked camera.
+    @throws RuntimeError  The camera gave no frame.
+    """
     return open_camera(config)
 
 
-def run_bench(link: Link, detector, plan: Optional[HandoverPlan], config: HandoverConfig,
-              bench_alt_m: float, trace) -> None:
-    """Runs guidance on the ground against the real Cube and camera, sending nothing. Ctrl-C ends it."""
+def run_bench(link: Link, detector: TargetDetector, plan: Optional[HandoverPlan],
+              config: HandoverConfig, bench_alt_m: float, trace: TraceFn) -> None:
+    """!
+    @brief Runs guidance on the ground against the real Cube and camera, sending nothing.
+
+    Repeats handovers until Ctrl-C (KeyboardInterrupt).
+
+    @param link         Connected link.
+    @param detector     The camera.
+    @param plan         The mission's handover, or None (only logged).
+    @param config       Guidance settings.
+    @param bench_alt_m  Height to use instead of the FC's, metres.
+    @param trace        Per-tick trace callback.
+    """
     logger.warning("BENCH MODE at %.2f m: guidance runs on the real camera and the Cube's real "
                    "attitude, but NOTHING is sent (no setpoints, no hand-back). Ctrl-C to stop.",
                    bench_alt_m)
@@ -276,11 +336,21 @@ def run_bench(link: Link, detector, plan: Optional[HandoverPlan], config: Handov
             time.sleep(1.0)
 
 
-def _camera_arg(value: str):
+def _camera_arg(value: str) -> Union[int, str]:
+    """!
+    @brief argparse type for --camera.
+    @param value  The argument.
+    @return An int index for digits (`"0"` -> 0), else the device path.
+    """
     return int(value) if value.isdigit() else value
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """!
+    @brief Command-line entry point for a hardware run.
+    @param argv  Arguments (default: sys.argv[1:]).
+    @return The process exit code: 0 OK, 1 failed, 2 not on the Jetson, 130 Ctrl-C.
+    """
     defaults = HandoverConfig()
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -311,17 +381,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def run_session(args: argparse.Namespace, default_name: str, make_detector: DetectorFactory,
                 sitl: bool) -> int:
-    """Runs one session (hardware or SITL) on the Jetson, with its own log files.
-
-    Args:
-        args: Parsed arguments: device, baud, camera, check_only, bench, bench_alt,
-            name and log_dir.
-        default_name: Label for the log files when ``args.name`` isn't set.
-        make_detector: Builds the target detector (after the camera check).
-        sitl: True for ArduPilot SITL (network link), False for the Cube (serial).
-
-    Returns:
-        The process exit code.
+    """!
+    @brief Runs one session (hardware or SITL) on the Jetson, with its own log files.
+    @param args           Parsed arguments: device, baud, camera, check_only, bench,
+                          bench_alt, name and log_dir.
+    @param default_name   Label for the log files when `args.name` isn't set.
+    @param make_detector  Builds the target detector (after the camera check).
+    @param sitl           True for ArduPilot SITL (network link), False for the Cube (serial).
+    @return The process exit code.
     """
     if not on_jetson():
         print("This runs on the Jetson only (no /etc/nv_tegra_release here). SSH into the "
@@ -331,37 +398,108 @@ def run_session(args: argparse.Namespace, default_name: str, make_detector: Dete
     try:
         return _run(args, run_log, make_detector, sitl)
     finally:
-        written = [p for p in (run_log.log_path, run_log.telemetry_path, run_log.handover_path)
-                   if os.path.exists(p)]
-        logger.info("Log files: %s", ", ".join(written))
+        logger.info("Log files: %s", ", ".join(run_log.written()))
         run_log.close()
+
+
+def _wrong_device(device: str, sitl: bool) -> Optional[str]:
+    """!
+    @brief Checks the device suits the entry point, before anything is opened.
+    @param device  pymavlink device string.
+    @param sitl    True for drone_controller (SITL), False for mission_controller (Cube).
+    @return An error message if the device is the wrong kind, else None.
+    """
+    if is_network_device(device) == sitl:
+        return None
+    if sitl:
+        return ("drone_controller is for SITL over the network; refusing serial device %s "
+                "(use mission_controller for the Cube)" % device)
+    return ("mission_controller is for the Cube over a serial port; refusing %s "
+            "(use drone_controller for SITL)" % device)
+
+
+def _summary(outcome: Optional[str], released: Optional[bool], ticks: int) -> str:
+    """!
+    @brief The RUN SUMMARY line of a flight with a handover in the mission.
+    @param outcome   The handover outcome, or None if it never started.
+    @param released  True/False if the release was watched for, None if not attempted.
+    @param ticks     Handover trace rows written.
+    @return The summary text.
+    """
+    return "RUN SUMMARY: handover %s, release %s, %d handover ticks recorded" % (
+        outcome or "never started",
+        "confirmed" if released else "not confirmed" if released is False else "not attempted",
+        ticks)
+
+
+def fly(link: Link, detector: TargetDetector, config: HandoverConfig,
+        trace_csv: flight_log.CsvLog) -> str:
+    """!
+    @brief One flight: waits for arming, re-reads the mission, runs the handover, waits to land.
+
+    The mission is downloaded again every time the vehicle arms, so a mission
+    re-uploaded after the program started (or after a disarm on the ground) is
+    the one used. A disarm on the ground goes back to waiting for the next arming.
+    Don't re-upload the mission while armed.
+
+    @param link       Connected link.
+    @param detector   The checked target detector.
+    @param config     Flight settings.
+    @param trace_csv  The handover trace file.
+    @return The RUN SUMMARY line.
+    """
+    while True:
+        wait_for_arm(link)
+        logger.info("Re-reading the mission the FC is about to fly")
+        plan = load_handover(link, config)
+        if plan is None:
+            logger.warning("No handover in the loaded mission: recording only, the Jetson "
+                           "sends nothing this flight")
+            if wait_for_disarm(link):
+                return "RUN SUMMARY: no handover in the mission, nothing sent"
+            continue
+        controller = HandoverController(link, detector, plan, config, trace=trace_csv.write)
+        outcome, released = None, None
+        if controller.wait_for_handover(stop_on_disarm=True):
+            servo_before = servo_output_us(link, config.servo_channel)
+            outcome = controller.run()
+            logger.info("Handover outcome: %s", outcome)
+            if outcome == LOCKED and plan.release_pwm_us is not None:
+                released = confirm_fc_release(link, config.servo_channel, plan.release_pwm_us,
+                                              servo_before)
+            wait_for_disarm(link)
+        elif not controller.flew:
+            continue                       # disarmed on the ground: wait for the next arming
+        return _summary(outcome, released, trace_csv.rows)
 
 
 def _run(args: argparse.Namespace, run_log: flight_log.RunLog, make_detector: DetectorFactory,
          sitl: bool) -> int:
+    """!
+    @brief The body of run_session(), with logging already set up.
+    @param args           Parsed arguments (see run_session()).
+    @param run_log        This run's log files.
+    @param make_detector  Builds the target detector.
+    @param sitl           True for SITL, False for the Cube.
+    @return The process exit code.
+    """
     config = HandoverConfig(device=args.device, baud=args.baud, camera_index=args.camera)
     logger.info("Run log: %s", run_log.log_path)
     logger.info("%s run. Arguments: %s", "SITL" if sitl else "Hardware", vars(args))
     logger.info("Config: %s", config)
     logger.info("Host %s, Python %s", platform.node(), platform.python_version())
-    logger.info("Drop alt %.2f m (FC releases servo %d -> %d us) | max %.1f m/s | "
-                "lost-lock %.0f s",
-                config.drop_alt_m, config.servo_channel, config.servo_release_pwm_us,
-                config.max_horizontal_speed_m_s, config.lost_lock_timeout_s)
+    logger.info("Drop alt %.2f m (FC releases servo %d) | max %.1f m/s | lost-lock %.0f s",
+                config.drop_alt_m, config.servo_channel, config.max_horizontal_speed_m_s,
+                config.lost_lock_timeout_s)
+    wrong = _wrong_device(config.device, sitl)
+    if wrong is not None:
+        logger.error("%s", wrong)
+        return 1
     try:
         link = Link.connect(LinkConfig(config.device, baud=config.baud))
     except (LinkTimeoutError, LinkStreamError, OSError) as e:  # OSError covers SerialException
         logger.error("Could not connect to the %s on %s: %s", "SITL" if sitl else "Cube",
                      config.device, e)
-        return 1
-    if link.is_serial == sitl:
-        if sitl:
-            logger.error("drone_controller is for SITL over the network; refusing serial device "
-                         "%s (use mission_controller for the Cube)", config.device)
-        else:
-            logger.error("mission_controller is for the Cube over a serial port; refusing %s "
-                         "(use drone_controller for SITL)", config.device)
-        link.close()
         return 1
     detector = None
     recorder = None
@@ -373,17 +511,16 @@ def _run(args: argparse.Namespace, run_log: flight_log.RunLog, make_detector: De
         plan = load_handover(link, config)
         log_fc_setup(link, config)
         logger.info("Mode %s, %s", commands.current_mode(link),
-                    "armed" if is_armed(link.latest("HEARTBEAT")) else "disarmed")
+                    "armed" if commands.is_armed(link) else "disarmed")
 
-        if not args.check_only:
-            try:
-                detector = make_detector(link, config)
-            except RuntimeError as e:
-                logger.error("CAMERA FAILED: %s", e)
-                return 1
         if args.check_only:
             logger.info("CHECK DONE")
             return 0
+        try:
+            detector = make_detector(link, config)
+        except RuntimeError as e:
+            logger.error("CAMERA FAILED: %s", e)
+            return 1
         logger.info("READY")
 
         trace_csv = flight_log.CsvLog(run_log.handover_path, TRACE_FIELDS)
@@ -393,27 +530,7 @@ def _run(args: argparse.Namespace, run_log: flight_log.RunLog, make_detector: De
                       trace_csv.write)
             return 0  # not reached: bench runs until Ctrl-C
 
-        outcome, released = None, None
-        if plan is None:
-            logger.warning("No handover in the loaded mission: recording only, the Jetson sends "
-                           "nothing this flight")
-            wait_until_disarmed(link, flown=False)
-            logger.info("RUN SUMMARY: no handover in the mission, nothing sent")
-            return 0
-        assert detector is not None  # set above for every run that gets here
-        controller = HandoverController(link, detector, plan, config, trace=trace_csv.write)
-        if controller.wait_for_handover():
-            servo_before = servo_output_us(link, config.servo_channel)
-            outcome = controller.run()
-            logger.info("Handover outcome: %s", outcome)
-            if outcome == LOCKED:
-                released = confirm_fc_release(link, config.servo_channel,
-                                              config.servo_release_pwm_us, servo_before)
-        wait_until_disarmed(link)
-        logger.info("RUN SUMMARY: handover %s, release %s, %d handover ticks recorded",
-                    outcome or "never started",
-                    "confirmed" if released else "not confirmed" if released is False
-                    else "not attempted", trace_csv.rows)
+        logger.info("%s", fly(link, detector, config, trace_csv))
         return 0
     except KeyboardInterrupt:
         if args.bench:

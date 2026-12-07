@@ -8,18 +8,25 @@ from pathlib import Path
 import pytest
 
 from drone_controller import run_sitl, sitl_config
+from drone_controller.sim_detector import SimTargetDetector
 from mission_controller import run_flight
 from mission_controller.config.flight_params import HandoverConfig
 
 from link_fakes import FakeLink, NavGuidedVehicle
-from test_run_flight import FAST, FakeCamera, csv_rows, fake_camera, hardware, run_files
+from test_mission_check import good_mission, release
+from test_run_flight import FAST, FakeCamera, csv_rows, fake_camera, hardware, load, run_files
 
+## The drone_controller folder.
 PACKAGE = Path(__file__).resolve().parents[1]
+## Simulated target 1.5 m north of where the vehicle starts.
 TARGET = "%.7f,-118.15" % (35.05 + 1.5 / 111319.5)   # 1.5 m north of where the vehicle starts
 
 
 @pytest.fixture
 def vehicle(background):
+    """!
+    @brief Fixture: a simulated SITL vehicle on the ground, mission on item 1.
+    """
     sim = NavGuidedVehicle(FakeLink(device=sitl_config.SITL_DEVICE), guided_seq=5, start_seq=1)
     sim.mode = "STABILIZE"
     sim.armed = False
@@ -104,13 +111,14 @@ def test_no_camera_stops_the_run(sitl, monkeypatch, tmp_path):
     assert not any(c.method == "set_position_target_local_ned_send" for c in sitl.link.calls)
 
 
-def test_refuses_a_serial_link(sitl, tmp_path):
-    """SITL only: the Cube goes through mission_controller."""
-    sitl.link.device = "/dev/ttyTHS1"
-    assert run_sitl.main(["--log-dir", str(tmp_path)]) == 1
+def test_refuses_a_serial_link_before_connecting(monkeypatch, tmp_path):
+    """SITL only: the Cube goes through mission_controller, and its port is never opened."""
+    connects = []
+    monkeypatch.setattr(run_flight.Link, "connect", staticmethod(lambda config: connects.append(1)))
+    assert run_sitl.main(["--device", "/dev/ttyTHS1", "--log-dir", str(tmp_path)]) == 1
     _, text = run_files(tmp_path, "sitl")
     assert "drone_controller is for SITL over the network" in text
-    assert sitl.link.calls == []
+    assert connects == []
 
 
 def test_refuses_to_run_off_the_jetson(monkeypatch, tmp_path, capsys):
@@ -140,3 +148,81 @@ def test_reuses_mission_controller():
                  "MAV_CMD_COMPONENT_ARM_DISARM", "MAV_CMD_NAV_TAKEOFF", "MAV_CMD_DO_SET_MODE"):
         assert word not in text
     assert not re.search(r"^\s*(from|import)\s+\S*competition", text, re.M)
+
+
+# --- more SITL sessions ---------------------------------------------------------------
+
+
+def test_release_is_confirmed_at_the_missions_pwm(sitl, tmp_path):
+    """The release is checked against the mission's DO_SET_SERVO, not a hard-coded PWM."""
+    items = good_mission()
+    items[7] = release(pwm=1800)
+    load(sitl, items)
+    sitl.release = (7, 1800)
+    fly(sitl, until_seq=8)
+    assert run_sitl.main(["--target", TARGET, "--log-dir", str(tmp_path)]) == 0
+    _, text = run_files(tmp_path, "sitl")
+    assert "not the expected 1900 us" in text                 # warned about...
+    assert "FC released the payload: servo7_raw 1100 -> 1800 us" in text   # ...and confirmed
+    assert "RUN SUMMARY: handover locked, release confirmed" in text
+
+
+def test_lock_without_a_release_item_does_not_wait_for_one(sitl, tmp_path):
+    items = good_mission()
+    del items[7]                                  # no DO_SET_SERVO: resume is now item 7
+    load(sitl, items)
+    sitl.release_seq, sitl.resume_seq = 99, 7
+    fly(sitl, until_seq=7)
+    assert run_sitl.main(["--target", TARGET, "--log-dir", str(tmp_path)]) == 0
+    _, text = run_files(tmp_path, "sitl")
+    assert "Handing back to the FC at item 7 (no release item in the mission" in text
+    assert "RUN SUMMARY: handover locked, release not attempted" in text
+    assert "Release not seen" not in text and sitl.servos == {}
+
+
+def test_pilot_takeover_mid_handover(sitl, tmp_path):
+    far = "%.7f,-118.15" % (35.05 + 2.5 / 111319.5)   # takes > 1 s to centre
+
+    def pilot():
+        time.sleep(0.5)
+        sitl.armed, sitl.mode, sitl.alt_m, sitl.seq = True, "AUTO", 7.62, 5
+        time.sleep(0.6)
+        sitl.mode = "LOITER"                      # the pilot takes over
+        time.sleep(0.8)
+        sitl.armed = False
+
+    threading.Thread(target=pilot, daemon=True).start()
+    assert run_sitl.main(["--target", far, "--log-dir", str(tmp_path)]) == 0
+    _, text = run_files(tmp_path, "sitl")
+    assert "Stopping guidance: pilot_takeover" in text
+    assert "RUN SUMMARY: handover pilot_takeover, release not attempted" in text
+    assert sitl.servos == {} and not sitl.link.calls_to("command_long_send")
+
+
+def test_device_and_camera_options(sitl, monkeypatch, tmp_path):
+    configs = []
+    monkeypatch.setattr(run_flight.Link, "connect",
+                        staticmethod(lambda config: configs.append(config) or sitl.link))
+    assert run_sitl.main(["--check-only", "--device", "tcp:127.0.0.1:5762", "--camera", "2",
+                          "--log-dir", str(tmp_path)]) == 0
+    assert configs[0].device == "tcp:127.0.0.1:5762"
+    _, text = run_files(tmp_path, "sitl-check")
+    assert "camera_index=2" in text
+
+
+def test_simulated_frames_match_the_real_camera(sitl, tmp_path):
+    fly(sitl, until_seq=8)
+    assert run_sitl.main(["--target", TARGET, "--log-dir", str(tmp_path)]) == 0
+    stem, _ = run_files(tmp_path, "sitl")
+    ticks = [t for t in csv_rows(stem + "_handover.csv") if t["frame_w_px"]]
+    assert ticks and {(t["frame_w_px"], t["frame_h_px"]) for t in ticks} == {("1920", "1080")}
+
+
+def test_sim_target_detector_checks_then_closes_the_camera(sitl):
+    camera = sitl.camera
+    make = run_sitl.sim_target_detector((35.05, -118.15), hide_after_s=2.0)
+    detector = make(sitl.link, HandoverConfig())
+    assert isinstance(detector, SimTargetDetector)
+    assert camera.closed and camera.calls == 0
+    assert (detector.width_px, detector.height_px, detector.hide_after_s) == (1920, 1080, 2.0)
+    assert detector.wait_for_frame(0.1) == (1920, 1080)

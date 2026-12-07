@@ -1,4 +1,6 @@
-"""Jetson entry point for ArduPilot SITL (local testing only).
+"""!
+@file
+@brief Jetson entry point for ArduPilot SITL (local testing only).
 
 Runs mission_controller's flight code, unchanged, against ArduPilot SITL on the
 Jetson instead of the Cube. Mission Planner on the laptop connects to the same
@@ -6,19 +8,20 @@ SITL, uploads the mission, arms and starts AUTO, exactly as for a real flight.
 
 The only differences from a real flight:
 
-* it connects to SITL over TCP (``sitl_config.SITL_DEVICE``), never a serial port;
-* the camera is opened and checked as usual, then closed: SITL can't see the
-  real target, so a simulated target at a GPS point (``--target``) stands in
+- it connects to SITL over TCP (`sitl_config.SITL_DEVICE`), never a serial port;
+- the camera is opened and checked as usual, then closed: SITL can't see the
+  real target, so a simulated target at a GPS point (`--target`) stands in
   for it, drawn into the image from the SITL drone's position and attitude;
-* its logs go to ``drone_controller/logs/``.
+- its logs go to `drone_controller/logs/`.
 
-From the ``2026`` folder, on the Jetson, with ``./drone_controller/start_sitl.sh``
-running in another terminal::
-
-    python3 drone_controller/run_sitl.py                          # target from sitl_config.py
-    python3 drone_controller/run_sitl.py --target 35.0610,-118.1570
-    python3 drone_controller/run_sitl.py --hide-after 3           # lost-lock test
-    python3 drone_controller/run_sitl.py --check-only             # log the SITL setup, then exit
+From the `2026` folder, on the Jetson, with `./drone_controller/start_sitl.sh`
+running in another terminal:
+@verbatim
+python3 drone_controller/run_sitl.py                          # target from sitl_config.py
+python3 drone_controller/run_sitl.py --target 35.0610,-118.1570
+python3 drone_controller/run_sitl.py --hide-after 3           # lost-lock test
+python3 drone_controller/run_sitl.py --check-only             # log the SITL setup, then exit
+@endverbatim
 """
 
 import argparse
@@ -37,12 +40,20 @@ from mission_controller.config.flight_params import HandoverConfig  # noqa: E402
 from mission_controller.vehicle.link import Link  # noqa: E402
 from mission_controller.vision.detector import TargetDetector  # noqa: E402
 
+## Logger for this entry point.
 logger = logging.getLogger("run_sitl")
 
+## drone_controller/logs: where SITL runs write their files.
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
 def _lat_lon(value: str) -> Tuple[float, float]:
+    """!
+    @brief argparse type for --target.
+    @param value  `"LAT,LON"` in degrees.
+    @return `(lat, lon)`.
+    @throws argparse.ArgumentTypeError  Not two comma-separated numbers.
+    """
     try:
         lat, lon = (float(v) for v in value.split(","))
     except ValueError:
@@ -52,21 +63,39 @@ def _lat_lon(value: str) -> Tuple[float, float]:
 
 def sim_target_detector(target: Tuple[float, float], hide_after_s: Optional[float]
                         ) -> run_flight.DetectorFactory:
-    """Checks the camera like a flight does, then stands in a simulated target for it."""
+    """!
+    @brief Builds the SITL DetectorFactory: check the real camera, then simulate the target.
+    @param target        Simulated target `(lat, lon)`, degrees.
+    @param hide_after_s  Hide the target this long after first seeing it, or None.
+    @return A factory for run_flight.run_session().
+    """
 
     def make(link: Link, config: HandoverConfig) -> TargetDetector:
-        camera = run_flight.open_camera(config)   # raises RuntimeError if it gives no frame
+        """!
+        @brief Checks and closes the camera, then returns the simulated target detector.
+        @param link    Connected SITL link.
+        @param config  Camera settings (size and FOV are reused by the simulation).
+        @return A SimTargetDetector.
+        @throws RuntimeError  The camera gave no frame.
+        """
+        camera = run_flight.open_camera(config)
         camera.close()
         logger.info("Camera checked and closed: SITL uses the simulated target")
         logger.warning("SITL: simulated target at %.7f, %.7f%s", target[0], target[1],
                        "" if hide_after_s is None else " (hidden after %.0f s)" % hide_after_s)
         return SimTargetDetector(link, target[0], target[1], config.camera_hfov_deg,
-                                 config.camera_vfov_deg, hide_after_s=hide_after_s)
+                                 config.camera_vfov_deg, config.camera_width_px,
+                                 config.camera_height_px, hide_after_s=hide_after_s)
 
     return make
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """!
+    @brief Command-line entry point for a SITL run.
+    @param argv  Arguments (default: sys.argv[1:]).
+    @return The process exit code: 0 OK, 1 failed, 2 not on the Jetson, 130 Ctrl-C.
+    """
     defaults = HandoverConfig()
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)

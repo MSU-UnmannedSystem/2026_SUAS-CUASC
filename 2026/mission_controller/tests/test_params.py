@@ -1,9 +1,14 @@
+"""!
+@file
+@brief Read-only parameter access with fallback names.
+"""
+
 import time
 
 import pytest
 
 from mission_controller.vehicle import params
-from mission_controller.vehicle.params import ParamError, ParamValue
+from mission_controller.vehicle.params import ParamValue
 
 from link_fakes import FakeLink, param_value
 
@@ -61,15 +66,6 @@ def test_read_ignores_other_systems():
     assert params.read_param(link, "FS_GCS_ENABLE", timeout_s=0.05, retries=1) is None
 
 
-def test_set_param_verified_by_echo():
-    values = {"FS_GCS_ENABLE": 0.0}
-    link = autopilot_with(values)
-    params.set_param(link, "FS_GCS_ENABLE", 1)
-    assert values["FS_GCS_ENABLE"] == 1.0
-
-
-def test_set_param_without_matching_echo_raises():
-    link = FakeLink()
-    link.handlers["param_set_send"] = lambda l, call: l.deliver(param_value("FS_GCS_ENABLE", 0.0))
-    with pytest.raises(ParamError, match="FS_GCS_ENABLE"):
-        params.set_param(link, "FS_GCS_ENABLE", 1, timeout_s=0.1)
+def test_params_are_read_only():
+    """The Cube is set up from Mission Planner; the Jetson never writes parameters."""
+    assert not hasattr(params, "set_param")

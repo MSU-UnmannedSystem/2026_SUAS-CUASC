@@ -1,4 +1,6 @@
-"""Fixtures shared by the mission_controller and drone_controller test suites.
+"""!
+@file
+@brief Fixtures shared by the mission_controller and drone_controller test suites.
 
 Each suite's conftest.py imports them (``from shared_fixtures import *``).
 """
@@ -43,4 +45,5 @@ def _on_jetson(monkeypatch):
     monkeypatch.setattr(run_flight, "on_jetson", lambda: True)
 
 
+## Exported to each conftest.py.
 __all__ = ["background", "_logs_in_tmp", "_on_jetson"]

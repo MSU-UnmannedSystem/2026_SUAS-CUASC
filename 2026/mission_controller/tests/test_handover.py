@@ -12,12 +12,16 @@ from mission_controller.guidance import handover
 from mission_controller.guidance.handover import HandoverController
 from mission_controller.vehicle.mission import HandoverPlan
 
-from link_fakes import FakeLink, NavGuidedVehicle, SimDetector
+from link_fakes import (
+    FakeLink, NavGuidedVehicle, SimDetector, heartbeat, mission_current, position)
 
+## The handover layout of the simulated mission.
 PLAN = HandoverPlan(guided_seq=5, release_seq=7, resume_seq=8)
+## MAV_CMD_DO_SET_MISSION_CURRENT.
 SET_MISSION_CURRENT = 224
 
 # Same logic as the flight defaults, compressed in time so the suite stays fast.
+## Flight settings compressed in time.
 FAST: Dict[str, Any] = dict(
     max_horizontal_speed_m_s=2.0, horizontal_gain_per_s=1.0, center_hold_s=0.2,
     lost_lock_timeout_s=0.6, command_rate_hz=50.0)
@@ -25,11 +29,15 @@ FAST: Dict[str, Any] = dict(
 
 # At the 7.62 m drop altitude the 65 x 39.4 deg camera sees only about +/-2.7 m
 # nose-to-tail and +/-4.9 m side-to-side, so the target starts within that.
+## Where the target starts, relative to the vehicle.
 TARGET = dict(target_north_m=2.0, target_east_m=-1.5)
 
 
 @pytest.fixture
 def vehicle(background):
+    """!
+    @brief Fixture: a simulated vehicle on the NAV_GUIDED_ENABLE item, ticking in the background.
+    """
     sim = NavGuidedVehicle(FakeLink(), guided_seq=PLAN.guided_seq, **TARGET)
     background(sim.tick, period_s=0.01)
     time.sleep(0.03)
@@ -37,12 +45,23 @@ def vehicle(background):
 
 
 def make(vehicle, **overrides):
+    """!
+    @brief A HandoverController with FAST settings and a SimDetector.
+    @param vehicle    The NavGuidedVehicle.
+    @param overrides  HandoverConfig overrides.
+    @return `(controller, detector)`.
+    """
     config = HandoverConfig(**dict(FAST, **overrides))
     detector = SimDetector(vehicle, config.camera_hfov_deg, config.camera_vfov_deg)
     return HandoverController(vehicle.link, detector, PLAN, config), detector
 
 
 def handbacks(vehicle):
+    """!
+    @brief The mission items the Jetson handed back at.
+    @param vehicle  The NavGuidedVehicle.
+    @return seqs of every DO_SET_MISSION_CURRENT sent.
+    """
     return [int(s.params[0]) for s in vehicle.link.sent if s.command == SET_MISSION_CURRENT]
 
 
@@ -287,6 +306,12 @@ def test_broken_trace_never_stops_guidance(vehicle, caplog):
 
 
 def bench_vehicle(background, **kw):
+    """!
+    @brief A simulated vehicle for bench mode (on the ground, not in AUTO).
+    @param background  The background fixture.
+    @param kw          NavGuidedVehicle overrides.
+    @return The vehicle.
+    """
     sim = NavGuidedVehicle(FakeLink(), guided_seq=PLAN.guided_seq, start_seq=0, **kw)
     sim.mode = "STABILIZE"        # on the bench: not AUTO, not on the handover item
     sim.armed = False
@@ -331,3 +356,45 @@ def test_bench_needs_a_positive_height_and_flight_needs_a_plan(vehicle):
                            bench_alt_m=0.0)
     with pytest.raises(ValueError):
         HandoverController(vehicle.link, SimDetector(vehicle), None, HandoverConfig())
+
+
+# --- handover start and hand-back failures --------------------------------------------
+
+
+def test_no_fresh_telemetry_at_start_leaves_it_to_the_fc(vehicle):
+    """Heartbeat fine but position stale: the Jetson sends nothing and lets the FC time out."""
+    controller, _ = make(vehicle)
+    vehicle.publishing = False
+    time.sleep(0.05)
+    vehicle.link.deliver(heartbeat("AUTO", armed=True), mission_current(PLAN.guided_seq))
+    vehicle.link.cache_stale(position(7.62), age_s=5.0)
+    assert controller.run() == handover.LINK_LOST
+    assert vehicle.setpoints == [] and handbacks(vehicle) == []
+
+
+def test_authority_lost_before_start_sends_nothing(vehicle):
+    vehicle.mode = "LOITER"
+    time.sleep(0.05)
+    controller, _ = make(vehicle)
+    assert controller.run() == handover.PILOT_TAKEOVER
+    assert vehicle.link.calls_to("set_position_target_local_ned_send") == []
+
+
+def test_unconfirmed_hand_back_still_reports_the_outcome(vehicle, caplog):
+    """If the FC never ACKs the hand-back, its DO_GUIDED_LIMITS timeout ends the handover."""
+    controller, _ = make(vehicle)
+    vehicle.link.responder = lambda link, sent: None          # FC ignores the command
+    with caplog.at_level("ERROR"):
+        assert controller.run() == handover.LOCKED
+    assert handbacks(vehicle) and set(handbacks(vehicle)) == {PLAN.release_seq}  # retried
+    assert any("not confirmed" in r.getMessage() for r in caplog.records)
+
+
+def test_wait_for_handover_times_out(background):
+    sim = NavGuidedVehicle(FakeLink(), guided_seq=PLAN.guided_seq, start_seq=2)
+    background(sim.tick, period_s=0.02)
+    controller = HandoverController(sim.link, SimDetector(sim), PLAN, HandoverConfig(**FAST))
+    start = time.monotonic()
+    assert controller.wait_for_handover(poll_s=0.02, timeout_s=0.3) is False
+    assert 0.3 <= time.monotonic() - start < 1.0
+    assert sim.link.calls == []
